@@ -69,6 +69,7 @@ _RATING_TO_ACTUAL_SCORE: dict[int, float] = {
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
 _CONCEPT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,63}$")
+_EXPLICIT_CONCEPT_SLUG_RE = re.compile(r"^[a-z]{2,12}\.[a-z0-9_]{2,48}$")
 
 PEM_PRIVATE_KEY_BLOCK_RE = re.compile(
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
@@ -556,6 +557,45 @@ class MentorStore:
                 w=self.weights,
             ),
         }
+
+    def resolve_concept_id(
+        self,
+        raw_concept_id: str,
+        fallback_text: str = "",
+    ) -> tuple[Optional[str], str]:
+        """Resolve a user/LLM concept_id: exact match -> FTS5 match -> strict valid slug.
+
+        Refuses garbage/typos from minting orphan concepts by returning ``(None, error_message)``.
+        """
+        try:
+            clean_raw = _guard_secret_and_redact(raw_concept_id, field_name="concept_id").strip()
+        except ValueError as exc:
+            return None, str(exc)
+        if not clean_raw:
+            return None, "concept_id cannot be empty."
+
+        norm = re.sub(r"[^a-z0-9._-]+", "_", clean_raw.lower()).strip("._-")
+        if norm and self.get_concept(norm) is not None:
+            return norm, "exact"
+
+        # Fuzzy FTS5 resolution on raw_concept_id first, then fallback_text
+        hits = self.search_concepts(clean_raw, limit=1)
+        if hits:
+            return str(hits[0]["id"]), "fts"
+        if fallback_text and fallback_text.strip():
+            hits_fb = self.search_concepts(fallback_text, limit=1)
+            if hits_fb:
+                return str(hits_fb[0]["id"]), "fts_fallback"
+
+        # Only permit minting a brand-new concept when explicitly dot-namespaced (e.g. 'db.my_topic')
+        if _EXPLICIT_CONCEPT_SLUG_RE.match(clean_raw.lower()):
+            return clean_raw.lower(), "slug"
+
+        return (
+            None,
+            f"Unknown or invalid concept_id {raw_concept_id!r}. "
+            "Use an existing concept ID like 'db.mvcc_isolation' or 'async.cancellation'.",
+        )
 
     def _ensure_concept_exists(
         self,
@@ -1225,223 +1265,228 @@ class MentorStore:
         now_iso = _to_iso(now_utc)
 
         with self._lock:
-            with closing(self._connect()) as conn:
-                card_row = conn.execute(
-                    "SELECT * FROM cards WHERE id = ?",
-                    (int(card_id),),
-                ).fetchone()
-                if card_row is None:
-                    raise ValueError(f"Card id={card_id} not found.")
+            with closing(self._connect(manual_tx=True)) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    card_row = conn.execute(
+                        "SELECT * FROM cards WHERE id = ?",
+                        (int(card_id),),
+                    ).fetchone()
+                    if card_row is None:
+                        raise ValueError(f"Card id={card_id} not found.")
 
-                cid = str(card_row["concept_id"])
-                concept_row = conn.execute(
-                    "SELECT * FROM concepts WHERE id = ?",
-                    (cid,),
-                ).fetchone()
-                if concept_row is None:
-                    raise ValueError(f"Concept {cid!r} not found.")
-
-                prev_state = FSRSState(
-                    state=str(card_row["state"]),
-                    stability=float(card_row["stability"]),
-                    difficulty=float(card_row["difficulty"]),
-                    reps=int(card_row["reps"]),
-                    lapses=int(card_row["lapses"]),
-                    last_review_at=_parse_iso(card_row["last_review_at"]),
-                    due_at=_parse_iso(card_row["due_at"]),
-                )
-                desired_r = float(card_row["desired_retention"] or self.desired_retention)
-                if prev_state.last_review_at is not None:
-                    elapsed_days = max(
-                        0.0, (now_utc - prev_state.last_review_at).total_seconds() / 86400.0
-                    )
-                else:
-                    elapsed_days = 0.0
-
-                next_state, interval_days = schedule_review(
-                    prev_state,
-                    rating,
-                    now=now_utc,
-                    desired_retention=desired_r,
-                    w=self.weights,
-                )
-                next_due_iso = _to_iso(next_state.due_at or now_utc)
-
-                # 1. Update card FSRS-6 state
-                conn.execute(
-                    """
-                    UPDATE cards
-                    SET state = ?, stability = ?, difficulty = ?, reps = ?, lapses = ?,
-                        due_at = ?, last_review_at = ?
-                    WHERE id = ?
-                    """,
-                    (
-                        next_state.state,
-                        next_state.stability,
-                        next_state.difficulty,
-                        next_state.reps,
-                        next_state.lapses,
-                        next_due_iso,
-                        now_iso,
-                        int(card_id),
-                    ),
-                )
-
-                # 2. Insert telemetry review log
-                conn.execute(
-                    """
-                    INSERT INTO review_logs (
-                        card_id, concept_id, channel, rating, self_confidence,
-                        hints_used, latency_sec, elapsed_days,
-                        prev_stability, new_stability, prev_difficulty, new_difficulty,
-                        missing_points, error_pattern, user_answer_brief, reviewed_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        int(card_id),
-                        cid,
-                        clean_channel,
-                        rating,
-                        eff_conf,
-                        eff_hints,
-                        eff_latency,
-                        elapsed_days,
-                        prev_state.stability,
-                        next_state.stability,
-                        prev_state.difficulty,
-                        next_state.difficulty,
-                        json.dumps(clean_missing, ensure_ascii=False),
-                        clean_error,
-                        clean_brief,
-                        now_iso,
-                    ),
-                )
-
-                # 3. Hybrid Elo + calibration update on concept node
-                elo_before = float(concept_row["elo_mastery"])
-                old_bias = float(concept_row["confidence_bias"])
-                old_hints = float(concept_row["avg_hints_needed"])
-                old_lat = float(concept_row["avg_latency_sec"])
-                old_reviews = int(concept_row["review_count"])
-                old_lapses = int(concept_row["lapse_count"])
-
-                y_actual = max(0.0, min(1.0, _RATING_TO_ACTUAL_SCORE[rating] - 0.10 * eff_hints))
-                bloom_level = int(card_row["bloom_level"] or 3)
-                beta_q = 850.0 + (bloom_level - 1) * 100.0 + (prev_state.difficulty - 5.0) * 20.0
-                expected_score = 1.0 / (1.0 + (10.0 ** ((beta_q - elo_before) / 400.0)))
-                elo_delta = ELO_K_FACTOR * (y_actual - expected_score)
-                elo_after = _clamp_elo(elo_before + elo_delta)
-
-                if eff_conf is not None:
-                    conf_norm = (eff_conf - 1) / 3.0
-                    bias_sample = conf_norm - y_actual
-                    new_bias = (0.7 * old_bias) + (0.3 * bias_sample)
-                else:
-                    new_bias = old_bias
-
-                new_reviews = old_reviews + 1
-                new_lapses = old_lapses + (1 if rating == 1 else 0)
-                new_avg_hints = ((old_hints * old_reviews) + eff_hints) / new_reviews
-                new_avg_lat = (
-                    ((old_lat * old_reviews) + eff_latency) / new_reviews
-                    if eff_latency > 0.0
-                    else old_lat
-                )
-
-                conn.execute(
-                    """
-                    UPDATE concepts
-                    SET elo_mastery = ?, confidence_bias = ?, avg_hints_needed = ?,
-                        avg_latency_sec = ?, review_count = ?, lapse_count = ?,
-                        last_reviewed_at = ?
-                    WHERE id = ?
-                    """,
-                    (
-                        elo_after,
-                        new_bias,
-                        new_avg_hints,
-                        new_avg_lat,
-                        new_reviews,
-                        new_lapses,
-                        now_iso,
-                        cid,
-                    ),
-                )
-
-                # 4. Upstream Concept-DAG propagation & root-gap detection
-                prereqs = conn.execute(
-                    """
-                    SELECT c.id, c.title, c.elo_mastery
-                    FROM concept_edges e
-                    JOIN concepts c ON c.id = e.prereq_id
-                    WHERE e.child_id = ?
-                    ORDER BY c.elo_mastery ASC
-                    """,
-                    (cid,),
-                ).fetchall()
-
-                propagated_prereqs: list[dict[str, Any]] = []
-                root_gap_concept_id: Optional[str] = None
-                root_gap_title: Optional[str] = None
-
-                if rating >= 3 and elo_delta > 0.0:
-                    upstream_delta = UPSTREAM_CREDIT_RATIO * elo_delta
-                    for pr in prereqs:
-                        pr_id = str(pr["id"])
-                        pr_before = float(pr["elo_mastery"])
-                        pr_after = _clamp_elo(pr_before + upstream_delta)
-                        conn.execute(
-                            "UPDATE concepts SET elo_mastery = ? WHERE id = ?",
-                            (pr_after, pr_id),
-                        )
-                        propagated_prereqs.append(
-                            {
-                                "concept_id": pr_id,
-                                "elo_before": round(pr_before, 1),
-                                "elo_after": round(pr_after, 1),
-                                "delta": round(pr_after - pr_before, 2),
-                            }
-                        )
-                elif rating <= 2 and prereqs:
-                    weakest = prereqs[0]
-                    if float(weakest["elo_mastery"]) < ROOT_GAP_ELO_THRESHOLD:
-                        root_gap_concept_id = str(weakest["id"])
-                        root_gap_title = str(weakest["title"])
-
-                # 5. Auto-record weak point pattern on Again/Hard if provided
-                if clean_error and rating <= 2:
-                    existing_wps = conn.execute(
-                        "SELECT id, pattern, occurrences, severity FROM weak_points WHERE concept_id = ? AND resolved = 0",
+                    cid = str(card_row["concept_id"])
+                    concept_row = conn.execute(
+                        "SELECT * FROM concepts WHERE id = ?",
                         (cid,),
-                    ).fetchall()
-                    norm_err = _normalize_pattern(clean_error)
-                    matched_wp = next(
-                        (r for r in existing_wps if _normalize_pattern(str(r["pattern"])) == norm_err),
-                        None,
+                    ).fetchone()
+                    if concept_row is None:
+                        raise ValueError(f"Concept {cid!r} not found.")
+
+                    prev_state = FSRSState(
+                        state=str(card_row["state"]),
+                        stability=float(card_row["stability"]),
+                        difficulty=float(card_row["difficulty"]),
+                        reps=int(card_row["reps"]),
+                        lapses=int(card_row["lapses"]),
+                        last_review_at=_parse_iso(card_row["last_review_at"]),
+                        due_at=_parse_iso(card_row["due_at"]),
                     )
-                    sev = 3 if rating == 1 else 2
-                    if matched_wp is not None:
-                        conn.execute(
-                            "UPDATE weak_points SET occurrences = ?, severity = ?, last_seen_at = ? WHERE id = ?",
-                            (
-                                int(matched_wp["occurrences"]) + 1,
-                                max(int(matched_wp["severity"]), sev),
-                                now_iso,
-                                int(matched_wp["id"]),
-                            ),
+                    desired_r = float(card_row["desired_retention"] or self.desired_retention)
+                    if prev_state.last_review_at is not None:
+                        elapsed_days = max(
+                            0.0, (now_utc - prev_state.last_review_at).total_seconds() / 86400.0
                         )
                     else:
-                        conn.execute(
-                            """
-                            INSERT INTO weak_points
-                                (concept_id, pattern, evidence, severity, occurrences, resolved, first_seen_at, last_seen_at)
-                            VALUES (?, ?, ?, ?, 1, 0, ?, ?)
-                            """,
-                            (cid, clean_error, f"Review ({clean_channel})", sev, now_iso, now_iso),
-                        )
-                    self._sync_concept_fts(conn, cid)
+                        elapsed_days = 0.0
 
-                conn.commit()
+                    next_state, interval_days = schedule_review(
+                        prev_state,
+                        rating,
+                        now=now_utc,
+                        desired_retention=desired_r,
+                        w=self.weights,
+                    )
+                    next_due_iso = _to_iso(next_state.due_at or now_utc)
+
+                    # 1. Update card FSRS-6 state
+                    conn.execute(
+                        """
+                        UPDATE cards
+                        SET state = ?, stability = ?, difficulty = ?, reps = ?, lapses = ?,
+                            due_at = ?, last_review_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            next_state.state,
+                            next_state.stability,
+                            next_state.difficulty,
+                            next_state.reps,
+                            next_state.lapses,
+                            next_due_iso,
+                            now_iso,
+                            int(card_id),
+                        ),
+                    )
+
+                    # 2. Insert telemetry review log
+                    conn.execute(
+                        """
+                        INSERT INTO review_logs (
+                            card_id, concept_id, channel, rating, self_confidence,
+                            hints_used, latency_sec, elapsed_days,
+                            prev_stability, new_stability, prev_difficulty, new_difficulty,
+                            missing_points, error_pattern, user_answer_brief, reviewed_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            int(card_id),
+                            cid,
+                            clean_channel,
+                            rating,
+                            eff_conf,
+                            eff_hints,
+                            eff_latency,
+                            elapsed_days,
+                            prev_state.stability,
+                            next_state.stability,
+                            prev_state.difficulty,
+                            next_state.difficulty,
+                            json.dumps(clean_missing, ensure_ascii=False),
+                            clean_error,
+                            clean_brief,
+                            now_iso,
+                        ),
+                    )
+
+                    # 3. Hybrid Elo + calibration update on concept node
+                    elo_before = float(concept_row["elo_mastery"])
+                    old_bias = float(concept_row["confidence_bias"])
+                    old_hints = float(concept_row["avg_hints_needed"])
+                    old_lat = float(concept_row["avg_latency_sec"])
+                    old_reviews = int(concept_row["review_count"])
+                    old_lapses = int(concept_row["lapse_count"])
+
+                    y_actual = max(0.0, min(1.0, _RATING_TO_ACTUAL_SCORE[rating] - 0.10 * eff_hints))
+                    bloom_level = int(card_row["bloom_level"] or 3)
+                    beta_q = 850.0 + (bloom_level - 1) * 100.0 + (prev_state.difficulty - 5.0) * 20.0
+                    expected_score = 1.0 / (1.0 + (10.0 ** ((beta_q - elo_before) / 400.0)))
+                    elo_delta = ELO_K_FACTOR * (y_actual - expected_score)
+                    elo_after = _clamp_elo(elo_before + elo_delta)
+
+                    if eff_conf is not None:
+                        conf_norm = (eff_conf - 1) / 3.0
+                        bias_sample = conf_norm - y_actual
+                        new_bias = (0.7 * old_bias) + (0.3 * bias_sample)
+                    else:
+                        new_bias = old_bias
+
+                    new_reviews = old_reviews + 1
+                    new_lapses = old_lapses + (1 if rating == 1 else 0)
+                    new_avg_hints = ((old_hints * old_reviews) + eff_hints) / new_reviews
+                    new_avg_lat = (
+                        ((old_lat * old_reviews) + eff_latency) / new_reviews
+                        if eff_latency > 0.0
+                        else old_lat
+                    )
+
+                    conn.execute(
+                        """
+                        UPDATE concepts
+                        SET elo_mastery = ?, confidence_bias = ?, avg_hints_needed = ?,
+                            avg_latency_sec = ?, review_count = ?, lapse_count = ?,
+                            last_reviewed_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            elo_after,
+                            new_bias,
+                            new_avg_hints,
+                            new_avg_lat,
+                            new_reviews,
+                            new_lapses,
+                            now_iso,
+                            cid,
+                        ),
+                    )
+
+                    # 4. Upstream Concept-DAG propagation & root-gap detection
+                    prereqs = conn.execute(
+                        """
+                        SELECT c.id, c.title, c.elo_mastery
+                        FROM concept_edges e
+                        JOIN concepts c ON c.id = e.prereq_id
+                        WHERE e.child_id = ?
+                        ORDER BY c.elo_mastery ASC
+                        """,
+                        (cid,),
+                    ).fetchall()
+
+                    propagated_prereqs: list[dict[str, Any]] = []
+                    root_gap_concept_id: Optional[str] = None
+                    root_gap_title: Optional[str] = None
+
+                    if rating >= 3 and elo_delta > 0.0:
+                        upstream_delta = UPSTREAM_CREDIT_RATIO * elo_delta
+                        for pr in prereqs:
+                            pr_id = str(pr["id"])
+                            pr_before = float(pr["elo_mastery"])
+                            pr_after = _clamp_elo(pr_before + upstream_delta)
+                            conn.execute(
+                                "UPDATE concepts SET elo_mastery = ? WHERE id = ?",
+                                (pr_after, pr_id),
+                            )
+                            propagated_prereqs.append(
+                                {
+                                    "concept_id": pr_id,
+                                    "elo_before": round(pr_before, 1),
+                                    "elo_after": round(pr_after, 1),
+                                    "delta": round(pr_after - pr_before, 2),
+                                }
+                            )
+                    elif rating <= 2 and prereqs:
+                        weakest = prereqs[0]
+                        if float(weakest["elo_mastery"]) < ROOT_GAP_ELO_THRESHOLD:
+                            root_gap_concept_id = str(weakest["id"])
+                            root_gap_title = str(weakest["title"])
+
+                    # 5. Auto-record weak point pattern on Again/Hard if provided
+                    if clean_error and rating <= 2:
+                        existing_wps = conn.execute(
+                            "SELECT id, pattern, occurrences, severity FROM weak_points WHERE concept_id = ? AND resolved = 0",
+                            (cid,),
+                        ).fetchall()
+                        norm_err = _normalize_pattern(clean_error)
+                        matched_wp = next(
+                            (r for r in existing_wps if _normalize_pattern(str(r["pattern"])) == norm_err),
+                            None,
+                        )
+                        sev = 3 if rating == 1 else 2
+                        if matched_wp is not None:
+                            conn.execute(
+                                "UPDATE weak_points SET occurrences = ?, severity = ?, last_seen_at = ? WHERE id = ?",
+                                (
+                                    int(matched_wp["occurrences"]) + 1,
+                                    max(int(matched_wp["severity"]), sev),
+                                    now_iso,
+                                    int(matched_wp["id"]),
+                                ),
+                            )
+                        else:
+                            conn.execute(
+                                """
+                                INSERT INTO weak_points
+                                    (concept_id, pattern, evidence, severity, occurrences, resolved, first_seen_at, last_seen_at)
+                                VALUES (?, ?, ?, ?, 1, 0, ?, ?)
+                                """,
+                                (cid, clean_error, f"Review ({clean_channel})", sev, now_iso, now_iso),
+                            )
+                        self._sync_concept_fts(conn, cid)
+
+                    conn.execute("COMMIT")
+                except Exception:
+                    conn.execute("ROLLBACK")
+                    raise
             self._ensure_permissions()
 
         return {
@@ -1670,74 +1715,82 @@ class MentorStore:
         if not clean_summary or contains_mentor_secret(clean_summary):
             clean_summary = f"Repeated terminal/build friction detected ({concept_id})"
 
+        already_closed = False
         with self._lock:
-            with closing(self._connect()) as conn:
-                cid = self._ensure_concept_exists(conn, concept_id)
-                conn.execute(
-                    "UPDATE concepts SET work_friction_cnt = work_friction_cnt + 1 WHERE id = ?",
-                    (cid,),
-                )
-                concept_row = conn.execute(
-                    "SELECT id, pillar, title FROM concepts WHERE id = ?",
-                    (cid,),
-                ).fetchone()
-                concept_title = str(concept_row["title"]) if concept_row is not None else cid
-                concept_pillar = str(concept_row["pillar"]) if concept_row is not None else ""
-
-                row = conn.execute(
-                    "SELECT * FROM friction_suggestions WHERE fingerprint = ?",
-                    (clean_fp,),
-                ).fetchone()
-
-                if row is None:
-                    cur = conn.execute(
-                        """
-                        INSERT INTO friction_suggestions (
-                            fingerprint, concept_id, summary, hit_count, status,
-                            first_hit_at, last_hit_at, prompted
-                        ) VALUES (?, ?, ?, 1, 'pending', ?, ?, 0)
-                        """,
-                        (clean_fp, cid, clean_summary, now_iso, now_iso),
+            with closing(self._connect(manual_tx=True)) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    cid = self._ensure_concept_exists(conn, concept_id)
+                    conn.execute(
+                        "UPDATE concepts SET work_friction_cnt = work_friction_cnt + 1 WHERE id = ?",
+                        (cid,),
                     )
-                    sug_id = int(cur.lastrowid)
-                    hit_count = 1
-                    status = "pending"
-                    prompted = 0
-                else:
-                    sug_id = int(row["id"])
-                    status = str(row["status"])
-                    prompted = int(row["prompted"] or 0)
-                    if status in ("accepted", "dismissed"):
-                        conn.commit()
-                        self._ensure_permissions()
-                        return None
+                    concept_row = conn.execute(
+                        "SELECT id, pillar, title FROM concepts WHERE id = ?",
+                        (cid,),
+                    ).fetchone()
+                    concept_title = str(concept_row["title"]) if concept_row is not None else cid
+                    concept_pillar = str(concept_row["pillar"]) if concept_row is not None else ""
 
-                    ref_dt = _parse_iso(row["first_hit_at"]) or _parse_iso(row["last_hit_at"])
-                    if ref_dt is not None and (now_utc - ref_dt) > timedelta(days=eff_window_days):
+                    row = conn.execute(
+                        "SELECT * FROM friction_suggestions WHERE fingerprint = ?",
+                        (clean_fp,),
+                    ).fetchone()
+
+                    if row is None:
+                        cur = conn.execute(
+                            """
+                            INSERT INTO friction_suggestions (
+                                fingerprint, concept_id, summary, hit_count, status,
+                                first_hit_at, last_hit_at, prompted
+                            ) VALUES (?, ?, ?, 1, 'pending', ?, ?, 0)
+                            """,
+                            (clean_fp, cid, clean_summary, now_iso, now_iso),
+                        )
+                        sug_id = int(cur.lastrowid)
                         hit_count = 1
+                        status = "pending"
                         prompted = 0
-                        conn.execute(
-                            """
-                            UPDATE friction_suggestions
-                            SET concept_id = ?, summary = ?, hit_count = 1,
-                                first_hit_at = ?, last_hit_at = ?, prompted = 0
-                            WHERE id = ?
-                            """,
-                            (cid, clean_summary, now_iso, now_iso, sug_id),
-                        )
                     else:
-                        hit_count = int(row["hit_count"]) + 1
-                        conn.execute(
-                            """
-                            UPDATE friction_suggestions
-                            SET concept_id = ?, summary = ?, hit_count = ?, last_hit_at = ?
-                            WHERE id = ?
-                            """,
-                            (cid, clean_summary, hit_count, now_iso, sug_id),
-                        )
+                        sug_id = int(row["id"])
+                        status = str(row["status"])
+                        prompted = int(row["prompted"] or 0)
+                        if status in ("accepted", "dismissed"):
+                            already_closed = True
+                            hit_count = int(row["hit_count"])
+                        else:
+                            ref_dt = _parse_iso(row["first_hit_at"]) or _parse_iso(row["last_hit_at"])
+                            if ref_dt is not None and (now_utc - ref_dt) > timedelta(days=eff_window_days):
+                                hit_count = 1
+                                prompted = 0
+                                conn.execute(
+                                    """
+                                    UPDATE friction_suggestions
+                                    SET concept_id = ?, summary = ?, hit_count = 1,
+                                        first_hit_at = ?, last_hit_at = ?, prompted = 0
+                                    WHERE id = ?
+                                    """,
+                                    (cid, clean_summary, now_iso, now_iso, sug_id),
+                                )
+                            else:
+                                hit_count = int(row["hit_count"]) + 1
+                                conn.execute(
+                                    """
+                                    UPDATE friction_suggestions
+                                    SET concept_id = ?, summary = ?, hit_count = ?, last_hit_at = ?
+                                    WHERE id = ?
+                                    """,
+                                    (cid, clean_summary, hit_count, now_iso, sug_id),
+                                )
 
-                conn.commit()
+                    conn.execute("COMMIT")
+                except Exception:
+                    conn.execute("ROLLBACK")
+                    raise
             self._ensure_permissions()
+
+            if already_closed:
+                return None
 
             if status == "pending" and prompted == 0 and hit_count >= eff_threshold:
                 return {

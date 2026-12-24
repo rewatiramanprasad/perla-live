@@ -4587,8 +4587,12 @@ class PerlaLivePTY:
         return bridge.send_proactive_message(text, reply_markup=reply_markup)
 
     def _handle_mentor_code_roast(self) -> None:
-        """Privacy-checked clipboard 5-YoE Code Review Roast reflex."""
-        from perla.mentor.code_roast import roast_code
+        """Privacy-checked, non-blocking clipboard 5-YoE Code Review Roast reflex."""
+        from perla.mentor.code_roast import (
+            CODE_ROAST_SECRET_REFUSAL_MESSAGE,
+            contains_roast_secret,
+            roast_code,
+        )
 
         decision, meta = check_active_screen_privacy()
         if not decision.allowed:
@@ -4608,43 +4612,89 @@ class PerlaLivePTY:
                 self._enqueue_speech(msg, record_latency=False)
             return
 
-        brain_fn = None
-        if self.brain is not None:
+        if contains_roast_secret(clip_code):
+            msg = CODE_ROAST_SECRET_REFUSAL_MESSAGE
+            self._write_chat_output(msg)
+            self._hud("action", "Perla · Privacy Guard", msg[:220])
+            if not self._muted_event.is_set():
+                self._enqueue_speech(msg, record_latency=False)
+            return
+
+        if self._stop_event.is_set():
+            return
+
+        self._brain_cancel_event.set()
+        cancel_event = threading.Event()
+        self._brain_cancel_event = cancel_event
+        self._hud("processing", "Perla · Roasting Code...", "5-YoE Senior SWE review chal raha hai...")
+
+        meta_copy = dict(meta)
+
+        def _worker() -> None:
             try:
-                has_chain = bool(self.brain.get_provider_chain())
-            except Exception:
-                has_chain = False
-            if has_chain:
-                def _brain_roast(prompt: str) -> Optional[str]:
-                    assert self.brain is not None
-                    res = self.brain.respond(
-                        prompt,
-                        auto_persona=False,
-                        save_to_session=False,
-                        strip_mentor_eval=True,
-                        allow_tools=False,
-                    )
-                    if getattr(res, "cancelled", False):
-                        return None
-                    return str(getattr(res, "text", res) or "").strip() or None
+                if cancel_event.is_set() or self._stop_event.is_set():
+                    return
 
-                brain_fn = _brain_roast
+                brain_fn = None
+                if self.brain is not None:
+                    try:
+                        has_chain = bool(self.brain.get_provider_chain())
+                    except Exception:
+                        has_chain = False
+                    if has_chain:
+                        def _brain_roast(prompt: str) -> Optional[str]:
+                            if cancel_event.is_set() or self._stop_event.is_set():
+                                return None
+                            assert self.brain is not None
+                            try:
+                                res = self.brain.respond(
+                                    prompt,
+                                    auto_persona=False,
+                                    save_to_session=False,
+                                    strip_mentor_eval=False,
+                                    allow_tools=False,
+                                    cancel_event=cancel_event,
+                                )
+                            except TypeError:
+                                res = self.brain.respond(
+                                    prompt,
+                                    auto_persona=False,
+                                    save_to_session=False,
+                                    strip_mentor_eval=False,
+                                    allow_tools=False,
+                                )
+                            if getattr(res, "cancelled", False) or cancel_event.is_set():
+                                return None
+                            return str(getattr(res, "text", res) or "").strip() or None
 
-        roast_res = roast_code(
-            clip_code,
-            app_name=meta.get("app_name", ""),
-            window_title=meta.get("window_title", ""),
-            url=meta.get("tab_url", ""),
-            mentor_manager=self.mentor,
-            brain_fn=brain_fn,
-            log_weak_points=True,
-        )
-        reply_text = str(roast_res.get("roast") or "Code roast unavailable.")
-        self._write_chat_output(reply_text)
-        self._hud("action", "Perla · Code Roast", reply_text[:220])
-        if reply_text and not self._muted_event.is_set():
-            spoken = condense_for_speech(reply_text, max_chars=420) or reply_text[:420]
-            self._enqueue_speech(spoken, record_latency=False)
+                        brain_fn = _brain_roast
+
+                roast_res = roast_code(
+                    clip_code,
+                    app_name=meta_copy.get("app_name", ""),
+                    window_title=meta_copy.get("window_title", ""),
+                    url=meta_copy.get("tab_url", ""),
+                    mentor_manager=self.mentor,
+                    brain_fn=brain_fn,
+                    log_weak_points=True,
+                )
+                if cancel_event.is_set() or self._stop_event.is_set():
+                    return
+                reply_text = str(roast_res.get("roast") or "Code roast unavailable.")
+                self._write_chat_output(reply_text)
+                self._hud("action", "Perla · Code Roast", reply_text[:220])
+                if reply_text and not self._muted_event.is_set():
+                    spoken = condense_for_speech(reply_text, max_chars=420) or reply_text[:420]
+                    self._enqueue_speech(spoken, record_latency=False)
+            except Exception as exc:
+                logger.exception("Mentor code roast worker failed: %s", exc)
+                log_event("mentor_code_roast_error", level="ERROR", error=redact_secrets(str(exc)))
+                if not self._muted_event.is_set() and not self._stop_event.is_set():
+                    self._hud("idle", "Perla · Ready", f'Say "{self.config.wake.phrase.title()}"')
+
+        self._register_worker_thread(
+            threading.Thread(target=_worker, name="perla-mentor-roast", daemon=True)
+        ).start()
 
     def _push_terminal_telegram_alert(self, alert: TriggerAlert) -> bool:
         """Push a local event trigger alert to Telegram (with inline Explain/agy buttons on build fail)."""
@@ -4746,6 +4796,22 @@ class PerlaLivePTY:
                     return True
                 if m_target_mode is not None:
                     self.set_voice_mode(m_target_mode, announce=False)
+                from perla.mentor.engine import _CODE_ROAST_RE
+
+                is_inline_roast = bool(
+                    m_reply
+                    and (
+                        "5-YoE Senior SWE Code Review Roast" in m_reply
+                        or _CODE_ROAST_RE.match((text or "").strip())
+                    )
+                )
+                if is_inline_roast:
+                    self._write_chat_output(m_reply)
+                    self._hud("action", "Perla · Code Roast", m_reply[:220])
+                    if not self._muted_event.is_set():
+                        spoken = condense_for_speech(m_reply, max_chars=420) or m_reply[:420]
+                        self._enqueue_speech(spoken, record_latency=False)
+                    return True
                 self._hud("action", "Perla · Senior SWE Mentor", m_reply[:220])
                 if m_reply and not self._muted_event.is_set():
                     self._enqueue_speech(m_reply, record_latency=False)

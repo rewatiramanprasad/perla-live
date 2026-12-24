@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 from typing import Any, Optional
 
 from perla.actions.browser_agent import BrowserActionGuard, is_browser_tool
@@ -34,43 +33,17 @@ def _clip(text: str, limit: int = _MAX_TOOL_OUTPUT_CHARS) -> str:
     return clean[: limit - 3].rstrip() + "..."
 
 
-_EXPLICIT_CONCEPT_SLUG_RE = re.compile(r"^[a-z]{2,12}\.[a-z0-9_]{2,48}$")
-
-
 def _resolve_mentor_concept_id(
     store: Any,
     raw_concept_id: str,
     *,
     fallback_query: str = "",
 ) -> str:
-    """Resolve an LLM-provided concept_id to an existing DAG node or a strictly valid slug."""
-    from perla.mentor.store import _guard_secret_and_redact
-
-    clean_raw = _guard_secret_and_redact(raw_concept_id, field_name="concept_id").strip()
-    if not clean_raw:
-        raise ValueError("concept_id cannot be empty.")
-
-    norm = re.sub(r"[^a-z0-9._-]+", "_", clean_raw.lower()).strip("._-")
-    if norm and store.get_concept(norm) is not None:
-        return norm
-
-    # Fuzzy FTS5 resolution on raw_concept_id first, then fallback_query
-    hits = store.search_concepts(clean_raw, limit=1)
-    if hits:
-        return str(hits[0]["id"])
-    if fallback_query and fallback_query.strip():
-        hits_fb = store.search_concepts(fallback_query, limit=1)
-        if hits_fb:
-            return str(hits_fb[0]["id"])
-
-    # Only permit creating a brand-new concept if explicitly dot-namespaced (e.g. 'db.my_topic')
-    if _EXPLICIT_CONCEPT_SLUG_RE.match(clean_raw.lower()):
-        return clean_raw.lower()
-
-    raise ValueError(
-        f"Unknown or invalid concept_id {raw_concept_id!r}. "
-        "Use an existing concept ID like 'db.mvcc_isolation' or 'async.cancellation'."
-    )
+    """Resolve an LLM-provided concept_id via MentorStore.resolve_concept_id."""
+    resolved, reason = store.resolve_concept_id(raw_concept_id, fallback_text=fallback_query)
+    if resolved is None:
+        raise ValueError(reason)
+    return resolved
 
 
 class BrainToolRegistry:

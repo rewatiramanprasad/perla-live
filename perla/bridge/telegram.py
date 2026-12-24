@@ -3129,7 +3129,17 @@ class TelegramBridge:
         _promoted_job_ids: Optional[list[int]] = None,
     ) -> tuple[str, str]:
         """Run privacy-guarded 5-YoE Code Review Roast asynchronously off `_poll_loop`."""
-        from perla.mentor.code_roast import roast_code
+        if self.mentor_manager is None:
+            return (
+                "Senior SWE Mentor abhi enabled nahi hai (config.yaml mein mentor.enabled: true set karo).",
+                "mentor_roast",
+            )
+
+        from perla.mentor.code_roast import (
+            CODE_ROAST_SECRET_REFUSAL_MESSAGE,
+            contains_roast_secret,
+            roast_code,
+        )
 
         clean_code = (code or "").strip()
         if not clean_code:
@@ -3139,29 +3149,44 @@ class TelegramBridge:
                 "mentor_roast",
             )
 
-        eff_chat_id = str(chat_id if chat_id is not None else self.allowed_chat_id)
+        # Fail-closed secret check synchronously BEFORE spinning up any async job
+        if contains_roast_secret(clean_code):
+            return (CODE_ROAST_SECRET_REFUSAL_MESSAGE, "mentor_roast")
 
-        def _brain_roast_fn(prompt: str) -> Optional[str]:
-            if self.brain is None:
-                return None
-            try:
-                res = self.brain.respond(
-                    prompt,
-                    auto_persona=False,
-                    save_to_session=False,
-                    strip_mentor_eval=True,
-                    allow_tools=False,
-                )
-            except TypeError:
-                res = self.brain.respond(prompt, auto_persona=False)
-            if getattr(res, "cancelled", False):
-                return None
-            ans = str(getattr(res, "text", res) or "").strip()
-            return ans or None
+        eff_chat_id = str(chat_id if chat_id is not None else self.allowed_chat_id)
 
         def _work(cancel_event: threading.Event) -> None:
             if cancel_event.is_set():
                 return
+
+            def _brain_roast_fn(prompt: str) -> Optional[str]:
+                if self.brain is None or cancel_event.is_set():
+                    return None
+                try:
+                    res = self.brain.respond(
+                        prompt,
+                        auto_persona=False,
+                        save_to_session=False,
+                        strip_mentor_eval=False,
+                        allow_tools=False,
+                        cancel_event=cancel_event,
+                    )
+                except TypeError:
+                    try:
+                        res = self.brain.respond(
+                            prompt,
+                            auto_persona=False,
+                            save_to_session=False,
+                            strip_mentor_eval=False,
+                            allow_tools=False,
+                        )
+                    except TypeError:
+                        res = self.brain.respond(prompt, auto_persona=False)
+                if getattr(res, "cancelled", False) or cancel_event.is_set():
+                    return None
+                ans = str(getattr(res, "text", res) or "").strip()
+                return ans or None
+
             roast_res = roast_code(
                 clean_code,
                 mentor_manager=self.mentor_manager,
@@ -3232,6 +3257,11 @@ class TelegramBridge:
         # 1b. Senior SWE Code Review Roast (`/roast <code>`) — strictly passive text audit (never executes!)
         m_roast = _MENTOR_ROAST_CMD_RE.match(clean)
         if m_roast:
+            if self.mentor_manager is None:
+                return (
+                    "Senior SWE Mentor abhi enabled nahi hai (config.yaml mein mentor.enabled: true set karo).",
+                    "mentor_roast",
+                )
             snippet = (m_roast.group("code") or "").strip()
             if not snippet:
                 return (
@@ -3239,22 +3269,39 @@ class TelegramBridge:
                     "Example:\n`/roast def fetch(u): return requests.get(u).json()`",
                     "mentor_roast",
                 )
-            from perla.mentor.code_roast import roast_code
+            from perla.mentor.code_roast import (
+                CODE_ROAST_SECRET_REFUSAL_MESSAGE,
+                contains_roast_secret,
+                roast_code,
+            )
+
+            if contains_roast_secret(snippet):
+                return (CODE_ROAST_SECRET_REFUSAL_MESSAGE, "mentor_roast")
 
             def _brain_roast_sync(prompt: str) -> Optional[str]:
-                if self.brain is None:
+                if self.brain is None or (cancel_event is not None and cancel_event.is_set()):
                     return None
                 try:
                     res = self.brain.respond(
                         prompt,
                         auto_persona=False,
                         save_to_session=False,
-                        strip_mentor_eval=True,
+                        strip_mentor_eval=False,
                         allow_tools=False,
+                        cancel_event=cancel_event,
                     )
                 except TypeError:
-                    res = self.brain.respond(prompt, auto_persona=False)
-                if getattr(res, "cancelled", False):
+                    try:
+                        res = self.brain.respond(
+                            prompt,
+                            auto_persona=False,
+                            save_to_session=False,
+                            strip_mentor_eval=False,
+                            allow_tools=False,
+                        )
+                    except TypeError:
+                        res = self.brain.respond(prompt, auto_persona=False)
+                if getattr(res, "cancelled", False) or (cancel_event is not None and cancel_event.is_set()):
                     return None
                 return str(getattr(res, "text", res) or "").strip() or None
 
@@ -3661,8 +3708,13 @@ class TelegramBridge:
                 return None
 
             self._last_route = route
+            logged_incoming = incoming_text or ("[Voice note]" if is_voice else "")
+            if route in ("mentor_roast", "mentor_roast_ack") or (
+                incoming_text and _MENTOR_ROAST_CMD_RE.match(incoming_text)
+            ):
+                logged_incoming = "/roast [code snippet]"
             self._record_chat_turn(
-                incoming_text=incoming_text or ("[Voice note]" if is_voice else ""),
+                incoming_text=logged_incoming,
                 reply_text=reply_text,
                 is_voice=is_voice,
                 route=route,
@@ -3683,7 +3735,7 @@ class TelegramBridge:
                 for jid in promoted_jobs:
                     self.job_manager.mark_ack_sent(jid)
                 promoted_jobs.clear()
-                if is_voice and self.voice_replies and route not in ("job_ack", "mentor_eval_ack"):
+                if is_voice and self.voice_replies and route not in ("job_ack", "mentor_eval_ack", "mentor_roast_ack"):
                     spoken_reply = condense_for_speech(reply_text, mode="normal") or reply_text
                     voice_path = self._synthesize_voice(spoken_reply)
                     if voice_path is not None:

@@ -1227,7 +1227,10 @@ class DashboardServer:
             )
             return HTTPStatus.OK, {"ok": True, "review": res}
         except ValueError as exc:
-            return HTTPStatus.BAD_REQUEST, {"error": str(exc)}
+            err_msg = str(exc)
+            if "not found" in err_msg.lower():
+                return HTTPStatus.NOT_FOUND, {"error": err_msg}
+            return HTTPStatus.BAD_REQUEST, {"error": err_msg}
 
     def _mentor_card_action(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         mgr = self._mentor_manager
@@ -1240,15 +1243,33 @@ class DashboardServer:
             concept_id = str(payload.get("concept_id") or "").strip()
             prompt = str(payload.get("prompt") or "").strip()
             mental_model = str(payload.get("mental_model") or "").strip()
+            memory_trick = str(payload.get("memory_trick") or "").strip()
+            hint_1 = str(payload.get("hint_1") or "").strip()
+            hint_2 = str(payload.get("hint_2") or "").strip()
             if not concept_id or not prompt or not mental_model:
                 return HTTPStatus.BAD_REQUEST, {
                     "error": "concept_id, prompt, and mental_model are required."
                 }
+            if len(prompt) > 1000:
+                return HTTPStatus.BAD_REQUEST, {"error": "prompt must be at most 1000 characters."}
+            if len(mental_model) > 1000:
+                return HTTPStatus.BAD_REQUEST, {"error": "mental_model must be at most 1000 characters."}
+            if len(memory_trick) > 400:
+                return HTTPStatus.BAD_REQUEST, {"error": "memory_trick must be at most 400 characters."}
+            if len(hint_1) > 400:
+                return HTTPStatus.BAD_REQUEST, {"error": "hint_1 must be at most 400 characters."}
+            if len(hint_2) > 400:
+                return HTTPStatus.BAD_REQUEST, {"error": "hint_2 must be at most 400 characters."}
+            resolved_cid, resolve_err = store.resolve_concept_id(
+                concept_id, fallback_text=f"{prompt} {mental_model}"
+            )
+            if resolved_cid is None:
+                return HTTPStatus.BAD_REQUEST, {"error": resolve_err}
             raw_expected = payload.get("expected_points")
             if isinstance(raw_expected, str):
-                expected_points = [ln.strip() for ln in raw_expected.splitlines() if ln.strip()]
+                expected_points = [ln.strip()[:400] for ln in raw_expected.splitlines() if ln.strip()][:8]
             elif isinstance(raw_expected, list):
-                expected_points = [str(x).strip() for x in raw_expected if str(x).strip()]
+                expected_points = [str(x).strip()[:400] for x in raw_expected if str(x).strip()][:8]
             else:
                 expected_points = []
             raw_bloom = payload.get("bloom_level", 3)
@@ -1256,13 +1277,13 @@ class DashboardServer:
                 return HTTPStatus.BAD_REQUEST, {"error": "bloom_level must be an integer 1..5."}
             try:
                 card = store.create_card(
-                    concept_id=concept_id,
+                    concept_id=resolved_cid,
                     prompt=prompt,
                     expected_points=expected_points,
                     mental_model=mental_model,
-                    memory_trick=str(payload.get("memory_trick") or "").strip(),
-                    hint_1=str(payload.get("hint_1") or "").strip(),
-                    hint_2=str(payload.get("hint_2") or "").strip(),
+                    memory_trick=memory_trick,
+                    hint_1=hint_1,
+                    hint_2=hint_2,
                     card_type=str(payload.get("card_type") or "scenario").strip(),
                     bloom_level=max(1, min(5, raw_bloom)),
                     source="manual",
@@ -1292,7 +1313,7 @@ class DashboardServer:
                 if isinstance(raw_hours, bool) or not isinstance(raw_hours, (int, float)):
                     raise ValueError("hours must be a finite number.")
                 hours = float(raw_hours)
-                if not math.isfinite(hours) or hours <= 0 or hours > 8760:
+                if not math.isfinite(hours) or hours < 0.05 or hours > 8760:
                     raise ValueError("hours must be between 0.05 and 8760.")
                 updated = store.snooze_card(card_id, hours=hours)
             except ValueError as exc:
@@ -1317,17 +1338,26 @@ class DashboardServer:
             pattern = str(payload.get("pattern") or "").strip()
             if not concept_id or not pattern:
                 return HTTPStatus.BAD_REQUEST, {"error": "concept_id and pattern are required."}
+            if len(pattern) > 240:
+                return HTTPStatus.BAD_REQUEST, {"error": "pattern must be at most 240 characters."}
             raw_sev = payload.get("severity", 2)
             if isinstance(raw_sev, bool) or not isinstance(raw_sev, int) or raw_sev not in (1, 2, 3):
                 return HTTPStatus.BAD_REQUEST, {"error": "severity must be an integer 1..3."}
-            create_card = bool(payload.get("create_card", True))
+            raw_create = payload.get("create_card", True)
+            if not isinstance(raw_create, bool):
+                return HTTPStatus.BAD_REQUEST, {"error": "create_card must be a boolean."}
+            resolved_cid, resolve_err = store.resolve_concept_id(
+                concept_id, fallback_text=pattern
+            )
+            if resolved_cid is None:
+                return HTTPStatus.BAD_REQUEST, {"error": resolve_err}
             try:
                 logged = store.log_weak_point(
-                    concept_id=concept_id,
+                    concept_id=resolved_cid,
                     pattern=pattern,
                     evidence="Logged via Dashboard",
                     severity=raw_sev,
-                    create_card=create_card,
+                    create_card=raw_create,
                 )
             except ValueError as exc:
                 return HTTPStatus.BAD_REQUEST, {"error": str(exc)}
@@ -1546,8 +1576,11 @@ class DashboardServer:
                     return None
                 raw = self.rfile.read(length) if length > 0 else b"{}"
                 try:
-                    parsed = json.loads(raw.decode("utf-8"))
-                except (UnicodeDecodeError, json.JSONDecodeError):
+                    def _reject_non_finite_json(val: str) -> Any:
+                        raise ValueError(f"Non-standard JSON constant: {val}")
+
+                    parsed = json.loads(raw.decode("utf-8"), parse_constant=_reject_non_finite_json)
+                except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON body."})
                     return None
                 if not isinstance(parsed, dict):

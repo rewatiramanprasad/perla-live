@@ -31,26 +31,77 @@ CODE_ROAST_SECRET_REFUSAL_MESSAGE = (
 _ENV_SECRET_LINE_RE = re.compile(
     r"^\s*(?:export\s+)?[A-Z0-9_]*(?:SECRET|TOKEN|API_KEY|PRIVATE_KEY|PASSWORD|PASSWD|"
     r"ACCESS_KEY|AUTH_TOKEN|BOT_TOKEN|CLIENT_SECRET|DATABASE_URL|DB_PASSWORD|AWS_SECRET)"
-    r"\s*=\s*['\"]?[^\s'\"#]{4,}",
+    r"\s*=\s*['\"]?([^\s'\"#]{4,})['\"]?",
     re.IGNORECASE | re.MULTILINE,
 )
 
 _HIGH_ENTROPY_CRED_RE = re.compile(
     r"(?:"
-    r"\bAKIA[0-9A-Z]{16}\b"
+    r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"
     r"|\bghp_[A-Za-z0-9]{20,}\b"
+    r"|\bgh[ousr]_[A-Za-z0-9_]{16,}\b"
     r"|\bgithub_pat_[A-Za-z0-9_]{20,}\b"
+    r"|\bglpat-[A-Za-z0-9_-]{16,}\b"
     r"|\bxox[baprs]-[A-Za-z0-9-]{10,}\b"
     r"|\bAIza[0-9A-Za-z_-]{20,}\b"
     r"|\bsk-(?:live|test|proj|ant-api03)?[A-Za-z0-9_-]{16,}\b"
+    r"|\brk_(?:live|test)_[A-Za-z0-9]{16,}\b"
     r"|\bgsk_[A-Za-z0-9]{16,}\b"
     r"|\bnvapi-[A-Za-z0-9_-]{16,}\b"
     r")",
 )
 
-_UNTRUSTED_OPEN_TAG_RE = re.compile(r"<\s*untrusted_code_snippet\s*>", re.IGNORECASE)
-_UNTRUSTED_CLOSE_TAG_RE = re.compile(r"</\s*untrusted_code_snippet\s*>", re.IGNORECASE)
+_PRIVATE_KEY_HEADER_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY\b",
+    re.IGNORECASE,
+)
+
+_URL_CRED_RE = re.compile(
+    r"\b[a-z][a-z0-9+.-]*://[^/\s@]*:[^/\s@]+@",
+    re.IGNORECASE,
+)
+
+_QUOTED_CRED_ASSIGN_RE = re.compile(
+    r"""(?<![A-Za-z])(?:password|passwd|pwd|api[_-]?key|secret[_-]?key|client[_-]?secret|"""
+    r"""access[_-]?token|auth[_-]?token|private[_-]?key|db[_-]?password|aws_secret_access_key|"""
+    r"""bot[_-]?token|secret)["']?\s*[:=]\s*["']([^"'\s]{6,})["']""",
+    re.IGNORECASE,
+)
+
+_PLACEHOLDER_SECRET_VALUES: frozenset[str] = frozenset(
+    {
+        "redacted",
+        "changeme",
+        "change_me",
+        "change-me",
+        "example",
+        "placeholder",
+        "dummy",
+        "sample",
+        "none",
+        "null",
+        "empty",
+        "unset",
+        "todo",
+        "fixme",
+    }
+)
+_PLACEHOLDER_SECRET_PREFIXES: tuple[str, ...] = (
+    "your_",
+    "your-",
+    "<your",
+    "example_",
+    "example-",
+    "placeholder",
+    "changeme",
+    "redacted",
+    "dummy_",
+    "fake_",
+)
+
+_UNTRUSTED_TAG_RE = re.compile(r"<\s*/?\s*untrusted_code_snippet\b[^>]*>", re.IGNORECASE)
 _MENTOR_EVAL_ANY_RE = re.compile(r"\[\s*MENTOR_EVAL\b[^\]]*\]?", re.IGNORECASE)
+_MAX_EVAL_STRIP_PASSES = 10
 
 _SQL_KEYWORD_RE = re.compile(
     r"\b(?:SELECT|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM|DROP\s+TABLE|WHERE)\b",
@@ -71,16 +122,62 @@ _SUBPROCESS_CALLS: frozenset[str] = frozenset(
 )
 
 
+def _is_placeholder_secret(value: str) -> bool:
+    v = (value or "").strip().lower()
+    if not v:
+        return True
+    if set(v) <= set("*•x._-"):
+        return True
+    if (
+        (v.startswith("<") and v.endswith(">"))
+        or (v.startswith("${") and v.endswith("}"))
+        or (v.startswith("{{") and v.endswith("}}"))
+        or (v.startswith("{") and v.endswith("}"))
+    ):
+        return True
+    if v in _PLACEHOLDER_SECRET_VALUES:
+        return True
+    return v.startswith(_PLACEHOLDER_SECRET_PREFIXES)
+
+
+def _strip_all_mentor_eval_markers(text: str) -> str:
+    """Strip [MENTOR_EVAL...] markers iteratively to a fixed point (defeats nested evasion)."""
+    out, _ = parse_and_strip_mentor_eval(text)
+    for _ in range(_MAX_EVAL_STRIP_PASSES):
+        nxt = _MENTOR_EVAL_ANY_RE.sub("", out)
+        if nxt == out:
+            break
+        out = nxt
+    return out
+
+
+def _escape_untrusted_tag(match: re.Match[str]) -> str:
+    return match.group(0).replace("<", "&lt;").replace(">", "&gt;")
+
+
 def contains_roast_secret(code: str) -> bool:
-    """Fail-closed secret detector for code snippets (API keys, private keys, OTPs, .env dumps)."""
+    """Fail-closed secret detector for code snippets (API keys, private keys, OTPs, URLs, JSON/dict creds, .env)."""
     raw = str(code or "")
     if not raw.strip():
         return False
-    if contains_mentor_secret(raw):
+    if _PRIVATE_KEY_HEADER_RE.search(raw):
         return True
     if _HIGH_ENTROPY_CRED_RE.search(raw):
         return True
-    if _ENV_SECRET_LINE_RE.search(raw):
+    if _URL_CRED_RE.search(raw):
+        return True
+    for m in _QUOTED_CRED_ASSIGN_RE.finditer(raw):
+        if not _is_placeholder_secret(m.group(1)):
+            return True
+    for m in _ENV_SECRET_LINE_RE.finditer(raw):
+        if not _is_placeholder_secret(m.group(1)):
+            return True
+    # Strip ONLY verified placeholder quoted assignments before generic mentor secret check
+    scrubbed = _QUOTED_CRED_ASSIGN_RE.sub(
+        lambda m: "" if _is_placeholder_secret(m.group(1)) else m.group(0),
+        raw,
+    )
+    if contains_mentor_secret(scrubbed):
         return True
     # Detect multi-line .env dump style (3+ UPPER_KEY=val lines where at least one looks credential-like)
     env_lines = re.findall(r"^\s*[A-Z][A-Z0-9_]{2,}\s*=\s*\S+", raw, flags=re.MULTILINE)
@@ -92,14 +189,12 @@ def contains_roast_secret(code: str) -> bool:
 
 
 def _sanitize_code_for_prompt(code: str) -> tuple[str, bool]:
-    """Truncate, strip [MENTOR_EVAL] markers, and escape untrusted wrapper tags."""
+    """Truncate, strip [MENTOR_EVAL] markers to fixed-point, and escape untrusted wrapper tags."""
     raw = str(code or "").replace("\x00", "")
     truncated = len(raw) > MAX_ROAST_CODE_CHARS
     clipped = raw[:MAX_ROAST_CODE_CHARS]
-    no_eval, _ = parse_and_strip_mentor_eval(clipped)
-    no_eval = _MENTOR_EVAL_ANY_RE.sub("", no_eval)
-    escaped = _UNTRUSTED_CLOSE_TAG_RE.sub("&lt;/untrusted_code_snippet&gt;", no_eval)
-    escaped = _UNTRUSTED_OPEN_TAG_RE.sub("&lt;untrusted_code_snippet&gt;", escaped)
+    no_eval = _strip_all_mentor_eval_markers(clipped)
+    escaped = _UNTRUSTED_TAG_RE.sub(_escape_untrusted_tag, no_eval)
     return escaped.strip(), truncated
 
 
@@ -456,7 +551,7 @@ def _detect_smells_regex(code: str) -> list[dict[str, str]]:
         found.setdefault("bare_except", _smell_bare_except())
 
     for m in re.finditer(
-        r"\b(?:requests\.(?:get|post|put|delete|patch|head|request)|urllib\.request\.urlopen|subprocess\.(?:run|call|check_call|check_output))\s*\(([^)]*)\)",
+        r"\b(?:requests\.(?:get|post|put|delete|patch|head|request)|urllib\.request\.urlopen|subprocess\.(?:run|call|check_call|check_output))\s*\(([^)]{0,500})\)",
         code,
         flags=re.DOTALL,
     ):
@@ -464,24 +559,30 @@ def _detect_smells_regex(code: str) -> list[dict[str, str]]:
             found.setdefault("missing_timeout", _smell_missing_timeout())
             break
 
-    if re.search(r"\bsubprocess\.[A-Za-z_]+\([^)]*shell\s*=\s*True", code, flags=re.DOTALL) or re.search(
-        r"\.execute\(\s*(?:f['\"]|['\"][^'\"]*(?:SELECT|INSERT|UPDATE|DELETE|DROP)[^'\"]*['\"]\s*(?:\+|%|\.format))",
+    if re.search(
+        r"\bsubprocess\.[A-Za-z_]+\([^)]{0,500}shell\s*=\s*True", code, flags=re.DOTALL
+    ) or re.search(
+        r"\.execute\(\s*(?:f['\"]|['\"][^'\"]{0,300}(?:SELECT|INSERT|UPDATE|DELETE|DROP)[^'\"]{0,300}['\"]\s*(?:\+|%|\.format))",
         code,
         flags=re.IGNORECASE,
     ):
         found.setdefault("shell_true_or_sqli", _smell_shell_or_sqli())
 
-    if re.search(r"\basync\s+def\b[\s\S]*?\btime\.sleep\s*\(", code):
+    m_async = re.search(r"\basync\s+def\b", code)
+    if m_async is not None and re.search(r"\btime\.sleep\s*\(", code[m_async.end() :]):
         found.setdefault("blocking_sleep_in_async", _smell_blocking_in_async())
 
-    if re.search(r"\bdef\s+\w+\s*\([^)]*=\s*(?:\[\]|\{\}|set\(\))", code):
+    if re.search(r"\bdef\s+\w+\s*\([^)]{0,500}=\s*(?:\[\]|\{\}|set\(\))", code):
         found.setdefault("mutable_default_arg", _smell_mutable_default())
 
     if re.search(r"@(?:functools\.)?(?:lru_cache\s*\(\s*maxsize\s*=\s*None\s*\)|cache\b)", code):
         found.setdefault("unbounded_cache_or_buffer", _smell_unbounded_memory())
 
-    if re.search(r"\bwhile\s+True\s*:[\s\S]*?\btry\s*:", code) and not re.search(
-        r"\b(?:jitter|random|uniform|backoff)\b", code, re.IGNORECASE
+    m_while = re.search(r"\bwhile\s+True\s*:", code)
+    if (
+        m_while is not None
+        and re.search(r"\btry\s*:", code[m_while.end() :])
+        and not re.search(r"\b(?:jitter|random|uniform|backoff)\b", code, re.IGNORECASE)
     ):
         found.setdefault("unbounded_retry_no_backoff", _smell_unbounded_retry())
 
@@ -490,12 +591,12 @@ def _detect_smells_regex(code: str) -> list[dict[str, str]]:
 
 def detect_code_smells(code: str) -> list[dict[str, str]]:
     """Fast pure-Python static heuristic pre-scanner for 5-YoE Senior SWE production smells."""
-    raw = str(code or "").strip()
+    raw = str(code or "").replace("\x00", "")[:MAX_ROAST_CODE_CHARS].strip()
     if not raw:
         return []
     try:
         smells = _detect_smells_ast(raw)
-    except SyntaxError:
+    except (SyntaxError, ValueError, RecursionError):
         smells = _detect_smells_regex(raw)
 
     smells.sort(key=lambda s: _SEVERITY_TO_INT.get(s.get("severity", "medium"), 2), reverse=True)
@@ -691,7 +792,7 @@ def _invoke_brain_roast(brain_fn: Any, prompt: str) -> Optional[str]:
                 prompt,
                 auto_persona=False,
                 save_to_session=False,
-                strip_mentor_eval=True,
+                strip_mentor_eval=False,
                 allow_tools=False,
             )
         except TypeError:
@@ -758,7 +859,7 @@ def roast_code(
         try:
             llm_out = _invoke_brain_roast(brain_fn, prep["prompt"])
             if llm_out:
-                cleaned, _ = parse_and_strip_mentor_eval(llm_out)
+                cleaned = _strip_all_mentor_eval_markers(llm_out)
                 cleaned = redact_mentor_text(cleaned).strip()
                 if cleaned:
                     roast_text = cleaned

@@ -583,7 +583,7 @@ _DASHBOARD_HTML_TEMPLATE = """<!doctype html>
             <option value="3">High (3)</option>
             <option value="1">Low (1)</option>
           </select>
-          <button type="button" class="primary" onclick="logMentorWeakPoint()">Log Weak Point</button>
+          <button type="button" id="mentor-wp-submit-btn" class="primary" onclick="logMentorWeakPoint(this)">Log Weak Point</button>
         </div>
         <div class="list" id="mentor-weak-points"></div>
       </div>
@@ -2019,21 +2019,21 @@ function renderMentorDueCards(cards) {
       btn.className = rd.cls;
       const pv = previews[String(rd.rating)] ? ` (${previews[String(rd.rating)]})` : '';
       btn.textContent = `${rd.label}${pv}`;
-      btn.addEventListener('click', () => gradeMentorCard(Number(c.id), rd.rating));
+      btn.addEventListener('click', () => gradeMentorCard(Number(c.id), rd.rating, bar));
       bar.appendChild(btn);
     }
 
     const snoozeBtn = document.createElement('button');
     snoozeBtn.type = 'button';
     snoozeBtn.textContent = 'Snooze 4h';
-    snoozeBtn.addEventListener('click', () => snoozeMentorCard(Number(c.id), 4));
+    snoozeBtn.addEventListener('click', () => snoozeMentorCard(Number(c.id), 4, bar));
     bar.appendChild(snoozeBtn);
 
     const suspBtn = document.createElement('button');
     suspBtn.type = 'button';
     suspBtn.className = 'danger';
     suspBtn.textContent = 'Suspend';
-    suspBtn.addEventListener('click', () => suspendMentorCard(Number(c.id), true));
+    suspBtn.addEventListener('click', () => suspendMentorCard(Number(c.id), true, bar));
     bar.appendChild(suspBtn);
 
     item.appendChild(bar);
@@ -2082,7 +2082,7 @@ function renderMentorWeakPoints(items) {
     const resBtn = document.createElement('button');
     resBtn.type = 'button';
     resBtn.textContent = 'Resolve ✅';
-    resBtn.addEventListener('click', () => resolveMentorWeakPoint(Number(wp.id)));
+    resBtn.addEventListener('click', () => resolveMentorWeakPoint(Number(wp.id), resBtn));
     actions.appendChild(resBtn);
 
     row.appendChild(left);
@@ -2127,14 +2127,14 @@ function renderMentorFriction(items) {
     addBtn.type = 'button';
     addBtn.className = 'primary';
     addBtn.textContent = 'Add Card ✅';
-    addBtn.addEventListener('click', () => handleMentorFriction(Number(f.id), 'accept'));
+    addBtn.addEventListener('click', () => handleMentorFriction(Number(f.id), 'accept', actions));
     actions.appendChild(addBtn);
 
     const disBtn = document.createElement('button');
     disBtn.type = 'button';
     disBtn.className = 'danger';
     disBtn.textContent = 'Dismiss ❌';
-    disBtn.addEventListener('click', () => handleMentorFriction(Number(f.id), 'dismiss'));
+    disBtn.addEventListener('click', () => handleMentorFriction(Number(f.id), 'dismiss', actions));
     actions.appendChild(disBtn);
 
     row.appendChild(left);
@@ -2172,41 +2172,59 @@ async function loadMentorRadar() {
   } catch (e) { toast(e.message, true); }
 }
 
-async function gradeMentorCard(cardId, rating) {
+async function withMentorButtonsDisabled(container, fn) {
+  const btns = container
+    ? (container.tagName === 'BUTTON' ? [container] : Array.from(container.querySelectorAll('button')))
+    : [];
+  for (const b of btns) b.disabled = true;
   try {
-    const data = await api('/api/mentor/review', {
-      method: 'POST',
-      body: JSON.stringify({ card_id: cardId, rating }),
-    });
-    const rev = data.review || {};
-    toast(`Logged · next review in ${rev.next_review_label || 'soon'} (Elo ${rev.elo_after || ''})`);
-    loadMentorRadar();
-  } catch (e) { toast(e.message, true); }
+    return await fn();
+  } finally {
+    for (const b of btns) b.disabled = false;
+  }
 }
 
-async function snoozeMentorCard(cardId, hours) {
-  try {
-    await api('/api/mentor/card', {
-      method: 'POST',
-      body: JSON.stringify({ action: 'snooze', card_id: cardId, hours }),
-    });
-    toast(`Snoozed card #${cardId} for ${hours}h`);
-    loadMentorRadar();
-  } catch (e) { toast(e.message, true); }
+async function gradeMentorCard(cardId, rating, container) {
+  return withMentorButtonsDisabled(container, async () => {
+    try {
+      const data = await api('/api/mentor/review', {
+        method: 'POST',
+        body: JSON.stringify({ card_id: cardId, rating }),
+      });
+      const rev = data.review || {};
+      toast(`Logged · next review in ${rev.next_review_label || 'soon'} (Elo ${rev.elo_after || ''})`);
+      await loadMentorRadar();
+    } catch (e) { toast(e.message, true); }
+  });
 }
 
-async function suspendMentorCard(cardId, suspend) {
-  try {
-    await api('/api/mentor/card', {
-      method: 'POST',
-      body: JSON.stringify({ action: suspend ? 'suspend' : 'unsuspend', card_id: cardId }),
-    });
-    toast(suspend ? `Suspended card #${cardId}` : `Unsuspended card #${cardId}`);
-    loadMentorRadar();
-  } catch (e) { toast(e.message, true); }
+async function snoozeMentorCard(cardId, hours, container) {
+  return withMentorButtonsDisabled(container, async () => {
+    try {
+      await api('/api/mentor/card', {
+        method: 'POST',
+        body: JSON.stringify({ action: 'snooze', card_id: cardId, hours }),
+      });
+      toast(`Snoozed card #${cardId} for ${hours}h`);
+      await loadMentorRadar();
+    } catch (e) { toast(e.message, true); }
+  });
 }
 
-async function logMentorWeakPoint() {
+async function suspendMentorCard(cardId, suspend, container) {
+  return withMentorButtonsDisabled(container, async () => {
+    try {
+      await api('/api/mentor/card', {
+        method: 'POST',
+        body: JSON.stringify({ action: suspend ? 'suspend' : 'unsuspend', card_id: cardId }),
+      });
+      toast(suspend ? `Suspended card #${cardId}` : `Unsuspended card #${cardId}`);
+      await loadMentorRadar();
+    } catch (e) { toast(e.message, true); }
+  });
+}
+
+async function logMentorWeakPoint(btn) {
   const cidEl = document.getElementById('mentor-wp-concept');
   const patEl = document.getElementById('mentor-wp-pattern');
   const sevEl = document.getElementById('mentor-wp-severity');
@@ -2217,37 +2235,44 @@ async function logMentorWeakPoint() {
     toast('Concept ID aur pattern dono bharo', true);
     return;
   }
-  try {
-    await api('/api/mentor/weak-point', {
-      method: 'POST',
-      body: JSON.stringify({ action: 'log', concept_id, pattern, severity }),
-    });
-    patEl.value = '';
-    toast('Weak point logged + targeted FSRS card added');
-    loadMentorRadar();
-  } catch (e) { toast(e.message, true); }
+  const submitBtn = btn || document.getElementById('mentor-wp-submit-btn');
+  return withMentorButtonsDisabled(submitBtn, async () => {
+    try {
+      await api('/api/mentor/weak-point', {
+        method: 'POST',
+        body: JSON.stringify({ action: 'log', concept_id, pattern, severity }),
+      });
+      patEl.value = '';
+      toast('Weak point logged + targeted FSRS card added');
+      await loadMentorRadar();
+    } catch (e) { toast(e.message, true); }
+  });
 }
 
-async function resolveMentorWeakPoint(weakPointId) {
-  try {
-    await api('/api/mentor/weak-point', {
-      method: 'POST',
-      body: JSON.stringify({ action: 'resolve', weak_point_id: weakPointId }),
-    });
-    toast(`Resolved weak point #${weakPointId}`);
-    loadMentorRadar();
-  } catch (e) { toast(e.message, true); }
+async function resolveMentorWeakPoint(weakPointId, container) {
+  return withMentorButtonsDisabled(container, async () => {
+    try {
+      await api('/api/mentor/weak-point', {
+        method: 'POST',
+        body: JSON.stringify({ action: 'resolve', weak_point_id: weakPointId }),
+      });
+      toast(`Resolved weak point #${weakPointId}`);
+      await loadMentorRadar();
+    } catch (e) { toast(e.message, true); }
+  });
 }
 
-async function handleMentorFriction(suggestionId, action) {
-  try {
-    await api('/api/mentor/friction', {
-      method: 'POST',
-      body: JSON.stringify({ action, suggestion_id: suggestionId }),
-    });
-    toast(action === 'accept' ? 'FSRS-6 card created from friction!' : 'Friction suggestion dismissed');
-    loadMentorRadar();
-  } catch (e) { toast(e.message, true); }
+async function handleMentorFriction(suggestionId, action, container) {
+  return withMentorButtonsDisabled(container, async () => {
+    try {
+      await api('/api/mentor/friction', {
+        method: 'POST',
+        body: JSON.stringify({ action, suggestion_id: suggestionId }),
+      });
+      toast(action === 'accept' ? 'FSRS-6 card created from friction!' : 'Friction suggestion dismissed');
+      await loadMentorRadar();
+    } catch (e) { toast(e.message, true); }
+  });
 }
 
 // SSE Live Heartbeat
