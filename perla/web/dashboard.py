@@ -16,6 +16,7 @@ import argparse
 import hmac
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -319,6 +320,7 @@ class DashboardServer:
         plugins: Optional[PluginManager] = None,
         clipboard_memory: Optional[ClipboardMemoryManager] = None,
         voice_preview_fn: Optional[Callable[..., Any]] = None,
+        mentor_manager: Optional[Any] = None,
     ) -> None:
         self.config_path = (
             Path(config_path)
@@ -350,6 +352,7 @@ class DashboardServer:
         self._plugins: Optional[PluginManager] = plugins
         self._plugins_sig: Optional[tuple[Any, ...]] = None
         self._clipboard_memory: Optional[ClipboardMemoryManager] = clipboard_memory
+        self._mentor_manager: Optional[Any] = mentor_manager
         self._session_watcher: MultiSessionManager = (
             session_watcher
             if session_watcher is not None
@@ -1160,6 +1163,221 @@ class DashboardServer:
             removed = mgr.clear()
         return {"ok": True, "cleared": True, "removed": removed}
 
+    # ------------------------------------------------------------------
+    # Senior SWE Mentor & Weakness Radar API
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _parse_strict_positive_int(value: Any, *, field_name: str) -> int:
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ValueError(f"{field_name} must be a positive integer.")
+        return int(value)
+
+    def _get_mentor_radar(self) -> dict[str, Any]:
+        mgr = self._mentor_manager
+        if mgr is None:
+            return {
+                "enabled": False,
+                "stats": {
+                    "avg_elo": 1000.0,
+                    "due_cards": 0,
+                    "reviews_7d": 0,
+                    "pass_rate_7d": None,
+                    "unresolved_weak_points": 0,
+                    "total_cards": 0,
+                    "blind_spots_count": 0,
+                },
+                "pillars": [],
+                "due_cards": [],
+                "weak_points": [],
+                "blind_spots": [],
+                "friction_suggestions": [],
+            }
+        store = getattr(mgr, "store", mgr)
+        return store.get_dashboard_radar_payload()
+
+    def _mentor_review(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        mgr = self._mentor_manager
+        if mgr is None:
+            return HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Senior SWE Mentor is disabled."}
+        store = getattr(mgr, "store", mgr)
+        try:
+            card_id = self._parse_strict_positive_int(payload.get("card_id"), field_name="card_id")
+            raw_rating = payload.get("rating")
+            if isinstance(raw_rating, bool) or not isinstance(raw_rating, int) or raw_rating not in (1, 2, 3, 4):
+                raise ValueError("rating must be an integer between 1 and 4.")
+            raw_hints = payload.get("hints_used", 0)
+            if isinstance(raw_hints, bool) or not isinstance(raw_hints, int):
+                raise ValueError("hints_used must be an integer between 0 and 3.")
+            hints_used = max(0, min(3, raw_hints))
+            raw_conf = payload.get("self_confidence")
+            self_conf: Optional[int] = None
+            if raw_conf is not None:
+                if isinstance(raw_conf, bool) or not isinstance(raw_conf, int) or raw_conf not in (1, 2, 3, 4):
+                    raise ValueError("self_confidence must be an integer between 1 and 4.")
+                self_conf = raw_conf
+            error_pattern = str(payload.get("error_pattern") or "").strip()[:200]
+            res = store.record_review(
+                card_id=card_id,
+                rating=raw_rating,
+                hints_used=hints_used,
+                self_confidence=self_conf,
+                error_pattern=error_pattern,
+                channel="dashboard",
+            )
+            return HTTPStatus.OK, {"ok": True, "review": res}
+        except ValueError as exc:
+            return HTTPStatus.BAD_REQUEST, {"error": str(exc)}
+
+    def _mentor_card_action(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        mgr = self._mentor_manager
+        if mgr is None:
+            return HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Senior SWE Mentor is disabled."}
+        store = getattr(mgr, "store", mgr)
+        action = str(payload.get("action") or "").strip().lower()
+
+        if action == "create":
+            concept_id = str(payload.get("concept_id") or "").strip()
+            prompt = str(payload.get("prompt") or "").strip()
+            mental_model = str(payload.get("mental_model") or "").strip()
+            if not concept_id or not prompt or not mental_model:
+                return HTTPStatus.BAD_REQUEST, {
+                    "error": "concept_id, prompt, and mental_model are required."
+                }
+            raw_expected = payload.get("expected_points")
+            if isinstance(raw_expected, str):
+                expected_points = [ln.strip() for ln in raw_expected.splitlines() if ln.strip()]
+            elif isinstance(raw_expected, list):
+                expected_points = [str(x).strip() for x in raw_expected if str(x).strip()]
+            else:
+                expected_points = []
+            raw_bloom = payload.get("bloom_level", 3)
+            if isinstance(raw_bloom, bool) or not isinstance(raw_bloom, int):
+                return HTTPStatus.BAD_REQUEST, {"error": "bloom_level must be an integer 1..5."}
+            try:
+                card = store.create_card(
+                    concept_id=concept_id,
+                    prompt=prompt,
+                    expected_points=expected_points,
+                    mental_model=mental_model,
+                    memory_trick=str(payload.get("memory_trick") or "").strip(),
+                    hint_1=str(payload.get("hint_1") or "").strip(),
+                    hint_2=str(payload.get("hint_2") or "").strip(),
+                    card_type=str(payload.get("card_type") or "scenario").strip(),
+                    bloom_level=max(1, min(5, raw_bloom)),
+                    source="manual",
+                )
+            except ValueError as exc:
+                return HTTPStatus.BAD_REQUEST, {"error": str(exc)}
+            return HTTPStatus.CREATED, {"ok": True, "card": card}
+
+        if action in ("suspend", "unsuspend"):
+            try:
+                card_id = self._parse_strict_positive_int(payload.get("card_id"), field_name="card_id")
+                updated = store.set_card_suspended(card_id, action == "suspend")
+            except ValueError as exc:
+                return HTTPStatus.BAD_REQUEST, {"error": str(exc)}
+            if not updated:
+                return HTTPStatus.NOT_FOUND, {"error": f"Card #{card_id} not found."}
+            return HTTPStatus.OK, {
+                "ok": True,
+                "card_id": card_id,
+                "suspended": action == "suspend",
+            }
+
+        if action == "snooze":
+            try:
+                card_id = self._parse_strict_positive_int(payload.get("card_id"), field_name="card_id")
+                raw_hours = payload.get("hours", 4.0)
+                if isinstance(raw_hours, bool) or not isinstance(raw_hours, (int, float)):
+                    raise ValueError("hours must be a finite number.")
+                hours = float(raw_hours)
+                if not math.isfinite(hours) or hours <= 0 or hours > 8760:
+                    raise ValueError("hours must be between 0.05 and 8760.")
+                updated = store.snooze_card(card_id, hours=hours)
+            except ValueError as exc:
+                return HTTPStatus.BAD_REQUEST, {"error": str(exc)}
+            if not updated:
+                return HTTPStatus.NOT_FOUND, {"error": f"Card #{card_id} not found or suspended."}
+            return HTTPStatus.OK, {"ok": True, "card_id": card_id, "hours": hours}
+
+        return HTTPStatus.BAD_REQUEST, {
+            "error": "Unsupported card action. Expected 'create', 'suspend', 'unsuspend', or 'snooze'."
+        }
+
+    def _mentor_weak_point_action(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        mgr = self._mentor_manager
+        if mgr is None:
+            return HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Senior SWE Mentor is disabled."}
+        store = getattr(mgr, "store", mgr)
+        action = str(payload.get("action") or "").strip().lower()
+
+        if action == "log":
+            concept_id = str(payload.get("concept_id") or "").strip()
+            pattern = str(payload.get("pattern") or "").strip()
+            if not concept_id or not pattern:
+                return HTTPStatus.BAD_REQUEST, {"error": "concept_id and pattern are required."}
+            raw_sev = payload.get("severity", 2)
+            if isinstance(raw_sev, bool) or not isinstance(raw_sev, int) or raw_sev not in (1, 2, 3):
+                return HTTPStatus.BAD_REQUEST, {"error": "severity must be an integer 1..3."}
+            create_card = bool(payload.get("create_card", True))
+            try:
+                logged = store.log_weak_point(
+                    concept_id=concept_id,
+                    pattern=pattern,
+                    evidence="Logged via Dashboard",
+                    severity=raw_sev,
+                    create_card=create_card,
+                )
+            except ValueError as exc:
+                return HTTPStatus.BAD_REQUEST, {"error": str(exc)}
+            return HTTPStatus.CREATED, {"ok": True, "weak_point": logged}
+
+        if action == "resolve":
+            try:
+                wp_id = self._parse_strict_positive_int(
+                    payload.get("weak_point_id"), field_name="weak_point_id"
+                )
+                resolved = store.resolve_weak_point(wp_id)
+            except ValueError as exc:
+                return HTTPStatus.BAD_REQUEST, {"error": str(exc)}
+            if not resolved:
+                return HTTPStatus.NOT_FOUND, {"error": f"Weak point #{wp_id} not found or already resolved."}
+            return HTTPStatus.OK, {"ok": True, "weak_point_id": wp_id, "resolved": True}
+
+        return HTTPStatus.BAD_REQUEST, {
+            "error": "Unsupported weak-point action. Expected 'log' or 'resolve'."
+        }
+
+    def _mentor_friction_action(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        mgr = self._mentor_manager
+        if mgr is None:
+            return HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Senior SWE Mentor is disabled."}
+        store = getattr(mgr, "store", mgr)
+        action = str(payload.get("action") or "").strip().lower()
+        try:
+            sug_id = self._parse_strict_positive_int(
+                payload.get("suggestion_id"), field_name="suggestion_id"
+            )
+        except ValueError as exc:
+            return HTTPStatus.BAD_REQUEST, {"error": str(exc)}
+
+        if action == "accept":
+            res = store.accept_friction_suggestion(sug_id)
+            if res is None:
+                return HTTPStatus.NOT_FOUND, {"error": f"Pending friction suggestion #{sug_id} not found."}
+            return HTTPStatus.OK, {"ok": True, "result": res}
+
+        if action == "dismiss":
+            ok = store.dismiss_friction_suggestion(sug_id)
+            if not ok:
+                return HTTPStatus.NOT_FOUND, {"error": f"Pending friction suggestion #{sug_id} not found."}
+            return HTTPStatus.OK, {"ok": True, "suggestion_id": sug_id, "dismissed": True}
+
+        return HTTPStatus.BAD_REQUEST, {
+            "error": "Unsupported friction action. Expected 'accept' or 'dismiss'."
+        }
+
     def _get_models(self) -> dict[str, Any]:
         mdir = self._get_models_dir()
         items = get_models_status(models_dir=mdir)
@@ -1436,6 +1654,9 @@ class DashboardServer:
                         limit = 20
                     self._send_json(HTTPStatus.OK, dash._get_clipboard(limit=limit))
                     return
+                if route == "/api/mentor/radar":
+                    self._send_json(HTTPStatus.OK, dash._get_mentor_radar())
+                    return
 
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {route}"})
 
@@ -1539,6 +1760,22 @@ class DashboardServer:
                     return
                 if route == "/api/clipboard/clear":
                     self._send_json(HTTPStatus.OK, dash._clear_clipboard())
+                    return
+                if route == "/api/mentor/review":
+                    status, data = dash._mentor_review(body)
+                    self._send_json(status, data)
+                    return
+                if route == "/api/mentor/card":
+                    status, data = dash._mentor_card_action(body)
+                    self._send_json(status, data)
+                    return
+                if route == "/api/mentor/weak-point":
+                    status, data = dash._mentor_weak_point_action(body)
+                    self._send_json(status, data)
+                    return
+                if route == "/api/mentor/friction":
+                    status, data = dash._mentor_friction_action(body)
+                    self._send_json(status, data)
                     return
 
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {route}"})
@@ -1652,7 +1889,22 @@ def main(argv: Optional[list[str]] = None) -> None:
     cfg = load_config(str(cfg_path))
     port = int(args.port) if args.port is not None else int(cfg.dashboard.port)
 
-    server = DashboardServer(config_path=cfg_path, config=cfg, port=port)
+    mentor_mgr = None
+    if cfg.mentor.enabled:
+        from perla.mentor import MentorManager
+
+        mentor_mgr = MentorManager(
+            db_path=cfg.mentor.db_path,
+            desired_retention=cfg.mentor.desired_retention,
+            experience_years=cfg.mentor.experience_years,
+        )
+
+    server = DashboardServer(
+        config_path=cfg_path,
+        config=cfg,
+        port=port,
+        mentor_manager=mentor_mgr,
+    )
     try:
         url = server.start(background=True)
     except OSError as exc:

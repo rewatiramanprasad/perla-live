@@ -67,9 +67,20 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "perla.mentor.friction_watcher",
         "build_friction_suggestion_card",
     ),
+    # code_roast
+    "CODE_ROAST_SECRET_REFUSAL_MESSAGE": (
+        "perla.mentor.code_roast",
+        "CODE_ROAST_SECRET_REFUSAL_MESSAGE",
+    ),
+    "MAX_ROAST_CODE_CHARS": ("perla.mentor.code_roast", "MAX_ROAST_CODE_CHARS"),
+    "contains_roast_secret": ("perla.mentor.code_roast", "contains_roast_secret"),
+    "detect_code_smells": ("perla.mentor.code_roast", "detect_code_smells"),
+    "prepare_code_roast": ("perla.mentor.code_roast", "prepare_code_roast"),
+    "roast_code": ("perla.mentor.code_roast", "roast_code"),
 }
 
 __all__ = [
+    "CODE_ROAST_SECRET_REFUSAL_MESSAGE",
     "CONCEPT_EDGES",
     "CONCEPT_SEEDS",
     "DEFAULT_MENTOR_DB_PATH",
@@ -77,6 +88,7 @@ __all__ = [
     "FSRS6_DEFAULT_W",
     "FSRS6Scheduler",
     "FSRSState",
+    "MAX_ROAST_CODE_CHARS",
     "MENTOR_SECRET_REFUSAL_MESSAGE",
     "PILLARS",
     "RATING_AGAIN",
@@ -102,15 +114,19 @@ __all__ = [
     "build_quiz_card_message",
     "build_reveal_and_grade_message",
     "build_study_system_prompt",
+    "contains_roast_secret",
+    "detect_code_smells",
     "evaluate_quiz_reply",
     "format_interval_label",
     "format_weakness_radar_message",
     "next_interval_days",
     "parse_and_strip_mentor_eval",
     "pillar_slug",
+    "prepare_code_roast",
     "preview_intervals",
     "register_mentor_telegram_callbacks",
     "retrievability",
+    "roast_code",
     "schedule_review",
 ]
 

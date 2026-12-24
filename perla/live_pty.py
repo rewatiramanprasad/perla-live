@@ -133,6 +133,7 @@ from perla.utils.context import (
     gather_context,
     get_active_browser_tab,
     get_frontmost_app,
+    read_clipboard,
 )
 from perla.utils.latency import LatencyProfiler
 from perla.utils.logging_manager import (
@@ -1558,6 +1559,7 @@ class PerlaLivePTY:
                 notes_timers=self.notes_timers,
                 plugins=self.plugins,
                 clipboard_memory=self.clipboard_memory,
+                mentor_manager=self.mentor,
             )
             if config.dashboard.enabled
             else None
@@ -4584,6 +4586,66 @@ class PerlaLivePTY:
             return False
         return bridge.send_proactive_message(text, reply_markup=reply_markup)
 
+    def _handle_mentor_code_roast(self) -> None:
+        """Privacy-checked clipboard 5-YoE Code Review Roast reflex."""
+        from perla.mentor.code_roast import roast_code
+
+        decision, meta = check_active_screen_privacy()
+        if not decision.allowed:
+            msg = decision.reason
+            self._write_chat_output(msg)
+            self._hud("action", "Perla · Privacy Guard", msg[:220])
+            if msg and not self._muted_event.is_set():
+                self._enqueue_speech(msg, record_latency=False)
+            return
+
+        clip_code = (read_clipboard() or "").strip()
+        if not clip_code:
+            msg = "Clipboard khali hai — pehle apna code snippet copy karo, phir bolo 'code roast karo'."
+            self._write_chat_output(msg)
+            self._hud("action", "Perla · Code Roast", msg[:220])
+            if not self._muted_event.is_set():
+                self._enqueue_speech(msg, record_latency=False)
+            return
+
+        brain_fn = None
+        if self.brain is not None:
+            try:
+                has_chain = bool(self.brain.get_provider_chain())
+            except Exception:
+                has_chain = False
+            if has_chain:
+                def _brain_roast(prompt: str) -> Optional[str]:
+                    assert self.brain is not None
+                    res = self.brain.respond(
+                        prompt,
+                        auto_persona=False,
+                        save_to_session=False,
+                        strip_mentor_eval=True,
+                        allow_tools=False,
+                    )
+                    if getattr(res, "cancelled", False):
+                        return None
+                    return str(getattr(res, "text", res) or "").strip() or None
+
+                brain_fn = _brain_roast
+
+        roast_res = roast_code(
+            clip_code,
+            app_name=meta.get("app_name", ""),
+            window_title=meta.get("window_title", ""),
+            url=meta.get("tab_url", ""),
+            mentor_manager=self.mentor,
+            brain_fn=brain_fn,
+            log_weak_points=True,
+        )
+        reply_text = str(roast_res.get("roast") or "Code roast unavailable.")
+        self._write_chat_output(reply_text)
+        self._hud("action", "Perla · Code Roast", reply_text[:220])
+        if reply_text and not self._muted_event.is_set():
+            spoken = condense_for_speech(reply_text, max_chars=420) or reply_text[:420]
+            self._enqueue_speech(spoken, record_latency=False)
+
     def _push_terminal_telegram_alert(self, alert: TriggerAlert) -> bool:
         """Push a local event trigger alert to Telegram (with inline Explain/agy buttons on build fail)."""
         bridge = getattr(self, "telegram_bridge", None)
@@ -4679,6 +4741,9 @@ class PerlaLivePTY:
         if self.mentor is not None:
             m_matched, m_reply, m_target_mode = self.mentor.handle_mentor_reflex(text)
             if m_matched:
+                if m_target_mode == "code_roast":
+                    self._handle_mentor_code_roast()
+                    return True
                 if m_target_mode is not None:
                     self.set_voice_mode(m_target_mode, announce=False)
                 self._hud("action", "Perla · Senior SWE Mentor", m_reply[:220])

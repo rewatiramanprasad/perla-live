@@ -92,6 +92,16 @@ _SKIP_DRILL_CARD_RE = re.compile(
     re.IGNORECASE,
 )
 
+_CODE_ROAST_RE = re.compile(
+    r"^(?:hey\s+perla\s*,?\s*|perla\s*,?\s*|please\s+)?"
+    r"(?:"
+    r"(?:mera\s+)?code\s+(?:roast|review)(?:\s+karo|\s+kar\s+do)?"
+    r"|(?:roast|review)\s+my\s+code"
+    r")"
+    r"(?:(?:\s*[:,-]\s*|\s*\n\s*)(?P<code>[\s\S]+))?$",
+    re.IGNORECASE,
+)
+
 _MENTOR_QUERY_CUES_RE = re.compile(
     r"\b(?:weak\s+point|weakness|revise|revision|drill|fsrs|interview|5\s*yoe|senior\s+swe|"
     r"system\s+design|mvcc|idempotency|deadlock|outbox|backpressure|raft|fencing|btree|wal|"
@@ -709,6 +719,27 @@ class MentorManager:
         # 5. Today's study plan
         if _STUDY_PLAN_RE.match(cleaned):
             return True, self.build_study_plan(minutes=15, now=now), None
+
+        # 5b. Code Review Roast ("code roast karo", "mera code review karo", "roast my code")
+        raw_trimmed = (text or "").strip()
+        m_roast = _CODE_ROAST_RE.match(raw_trimmed) or _CODE_ROAST_RE.match(cleaned)
+        if m_roast:
+            inline_code = (m_roast.group("code") or "").strip()
+            if inline_code:
+                from perla.mentor.code_roast import roast_code
+
+                roast_res = roast_code(
+                    inline_code,
+                    mentor_manager=self,
+                    brain_fn=None,
+                    log_weak_points=True,
+                )
+                return True, str(roast_res.get("roast") or ""), None
+            return (
+                True,
+                "Clipboard se code safely read karke 5 YoE review kar rahi hoon...",
+                "code_roast",
+            )
 
         # 6. Log weak point directly by voice
         for pat in _LOG_WEAK_POINT_PATTERNS:

@@ -491,6 +491,33 @@ class BrainToolRegistry:
                     },
                 },
             },
+            {
+                "type": "function",
+                "function": {
+                    "name": "mentor_roast_code",
+                    "description": (
+                        "Audit a code snippet at 5-YoE Senior SWE depth in intern-simple Roman Hinglish: "
+                        "detects real production smells (missing timeouts, bare except, SQLi/shell=True, "
+                        "blocking sleep in async, mutable defaults, unbounded caches, retry storms), "
+                        "refuses secrets/credentials/.env dumps, and logs the top weak point to the Weakness Graph."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "code": {
+                                "type": "string",
+                                "description": "Source code snippet to audit (max 4,000 chars, no secrets).",
+                            },
+                            "language": {
+                                "type": "string",
+                                "description": "Optional programming language hint (e.g. python, ts, go, sql).",
+                                "default": "",
+                            },
+                        },
+                        "required": ["code"],
+                    },
+                },
+            },
         ]
         if self.mcp_manager is not None and self.allowed_tools is None:
             try:
@@ -748,11 +775,26 @@ class BrainToolRegistry:
             "mentor_get_due_cards",
             "mentor_record_review",
             "mentor_create_card",
+            "mentor_roast_code",
         ):
             from perla.mentor.engine import MentorManager
 
             mgr = self.mentor if self.mentor is not None else MentorManager()
             store = mgr.store if hasattr(mgr, "store") else mgr
+
+            if name == "mentor_roast_code":
+                from perla.mentor.code_roast import roast_code
+
+                raw_code = str(args.get("code") or "")
+                language = str(args.get("language") or "").strip()
+                res = roast_code(
+                    raw_code,
+                    language=language,
+                    mentor_manager=mgr,
+                    brain_fn=None,
+                    log_weak_points=True,
+                )
+                return str(res.get("roast") or "Code roast unavailable.")
 
             if name == "mentor_get_weak_points":
                 try:

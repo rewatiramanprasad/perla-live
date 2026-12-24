@@ -326,6 +326,56 @@ _DASHBOARD_HTML_TEMPLATE = """<!doctype html>
   .badge.route-brain { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 50%, transparent); }
   .badge.route-local { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 45%, transparent); }
   .badge.voice { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 45%, transparent); }
+  .badge.danger { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, transparent); }
+  .mentor-radar-wrap {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 8px;
+    border-radius: 12px;
+    border: 1px solid var(--border);
+    background: var(--bg-input);
+    min-height: 310px;
+  }
+  .mentor-radar-svg {
+    width: 100%;
+    max-width: 440px;
+    height: auto;
+    display: block;
+  }
+  .mentor-card-item {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 13px 14px;
+    border-radius: 12px;
+    border: 1px solid var(--border);
+    background: var(--bg-input);
+  }
+  .mentor-reveal-box {
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px dashed color-mix(in srgb, var(--accent) 45%, var(--border));
+    background: color-mix(in srgb, var(--accent) 6%, var(--bg-card));
+    font-size: 0.84rem;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .mentor-btn-bar {
+    display: flex;
+    gap: 7px;
+    flex-wrap: wrap;
+    align-items: center;
+  }
+  .mentor-btn-bar button {
+    padding: 6px 10px;
+    font-size: 0.78rem;
+  }
+  .mentor-btn-again { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, var(--border)); }
+  .mentor-btn-hard { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 45%, var(--border)); }
+  .mentor-btn-good { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 45%, var(--border)); }
+  .mentor-btn-easy { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); }
 </style>
 </head>
 <body>
@@ -345,6 +395,7 @@ _DASHBOARD_HTML_TEMPLATE = """<!doctype html>
 
 <nav aria-label="Control Center Sections">
   <button class="tab active" data-tab="overview">Overview &amp; Health</button>
+  <button class="tab" data-tab="mentor">Mentor &amp; Weakness Radar</button>
   <button class="tab" data-tab="memory">Personal Memory</button>
   <button class="tab" data-tab="tasks">Reminders &amp; Todos</button>
   <button class="tab" data-tab="mcp">MCP &amp; Write-Locks</button>
@@ -483,6 +534,64 @@ _DASHBOARD_HTML_TEMPLATE = """<!doctype html>
         <button type="button" onclick="loadOverview()">Refresh</button>
       </div>
       <div class="list" id="doctor-checks"></div>
+    </div>
+  </section>
+
+  <!-- 1b. Senior SWE Mentor & Weakness Radar (5 YoE) -->
+  <section id="panel-mentor" class="panel">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;gap:10px;flex-wrap:wrap;">
+      <div>
+        <h2 style="margin:0;">Mentor &amp; Weakness Radar (5 YoE)</h2>
+        <div class="row-sub" id="mentor-status-sub">Loading FSRS-6 &amp; 8-Pillar Weakness Graph…</div>
+      </div>
+      <button type="button" onclick="loadMentorRadar()">Refresh Radar</button>
+    </div>
+
+    <div class="grid" id="mentor-kpis"></div>
+
+    <div class="grid-2" style="margin-bottom:18px;">
+      <div class="card">
+        <h3>8-Pillar Elo Mastery Radar (Inline SVG)</h3>
+        <div class="mentor-radar-wrap" id="mentor-radar-svg-host">
+          <div class="row-sub">Loading 8-pillar radar chart…</div>
+        </div>
+      </div>
+      <div class="card">
+        <h3>Pillar Breakdown &amp; Blind Spots</h3>
+        <div class="list" id="mentor-pillar-list" style="margin-bottom:14px;"></div>
+        <h3 style="margin-top:8px;">Overconfidence Blind Spots (Bias &gt; 0.25)</h3>
+        <div class="list" id="mentor-blind-spots"></div>
+      </div>
+    </div>
+
+    <div class="card" style="margin-bottom:18px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:10px;flex-wrap:wrap;">
+        <h2 style="margin:0;">Due FSRS-6 Active-Recall Queue</h2>
+        <span class="row-sub" id="mentor-due-sub"></span>
+      </div>
+      <div class="list" id="mentor-due-cards"></div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <h2>Unresolved Weak Points</h2>
+        <div class="inline-form">
+          <input type="text" id="mentor-wp-concept" placeholder="Concept ID (e.g. db.mvcc_isolation)" />
+          <input type="text" id="mentor-wp-pattern" placeholder="Misconception or prod anti-pattern..." />
+          <select id="mentor-wp-severity" style="width:auto;min-width:110px;">
+            <option value="2">Medium (2)</option>
+            <option value="3">High (3)</option>
+            <option value="1">Low (1)</option>
+          </select>
+          <button type="button" class="primary" onclick="logMentorWeakPoint()">Log Weak Point</button>
+        </div>
+        <div class="list" id="mentor-weak-points"></div>
+      </div>
+      <div class="card">
+        <h2>Pending Work-Friction Suggestions</h2>
+        <div class="row-sub" style="margin-bottom:10px;">Auto-detected repeated terminal/build issues ready to turn into FSRS-6 cards.</div>
+        <div class="list" id="mentor-friction-list"></div>
+      </div>
     </div>
   </section>
 
@@ -664,6 +773,7 @@ document.querySelectorAll('nav button.tab').forEach(btn => {
     const tab = btn.dataset.tab;
     document.getElementById('panel-' + tab).classList.add('active');
     if (tab === 'overview') loadOverview();
+    if (tab === 'mentor') loadMentorRadar();
     if (tab === 'memory') loadMemory();
     if (tab === 'tasks') loadTasks();
     if (tab === 'mcp') loadMcp();
@@ -1581,6 +1691,562 @@ async function clearVoiceprint() {
     await api('/api/voiceprint/clear', { method: 'POST', body: '{}' });
     toast('Voiceprint cleared');
     loadVoiceAndRoutines();
+  } catch (e) { toast(e.message, true); }
+}
+
+// ------------------------------------------------------------------
+// Senior SWE Mentor & Weakness Radar (100% XSS-safe DOM + Inline SVG)
+// ------------------------------------------------------------------
+
+function shortenPillarLabel(name) {
+  const map = {
+    'Concurrency & Async': 'Async & Conc',
+    'Distributed Systems': 'Distributed',
+    'Database Internals': 'DB Internals',
+    'System Design & Scale': 'System Design',
+    'Clean Architecture & APIs': 'Clean Arch',
+    'Testing & Verification': 'Testing',
+    'Debugging & Reliability': 'Reliability',
+    'DSA & Security': 'DSA & Sec',
+  };
+  return map[name] || String(name || '');
+}
+
+function renderMentorRadarSvg(pillars) {
+  const host = document.getElementById('mentor-radar-svg-host');
+  if (!host) return;
+  host.textContent = '';
+
+  const list = Array.isArray(pillars) ? pillars : [];
+  if (!list.length) {
+    const empty = document.createElement('div');
+    empty.className = 'row-sub';
+    empty.textContent = 'Mentor radar disabled or no pillars seeded yet.';
+    host.appendChild(empty);
+    return;
+  }
+
+  const size = 400;
+  const cx = 200;
+  const cy = 200;
+  const maxR = 128;
+  const n = list.length;
+
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', `0 0 ${size} ${size}`);
+  svg.setAttribute('class', 'mentor-radar-svg');
+  svg.setAttribute('role', 'img');
+  svg.setAttribute('aria-label', '8-Pillar Senior SWE Elo Weakness Radar');
+
+  function polarPoint(idx, radius) {
+    const angle = (-Math.PI / 2) + (idx * 2 * Math.PI) / n;
+    return [cx + radius * Math.cos(angle), cy + radius * Math.sin(angle)];
+  }
+
+  // Concentric reference rings (Elo 600, 900, 1200, 1600)
+  const rings = [0.25, 0.5, 0.75, 1.0];
+  for (const frac of rings) {
+    const r = maxR * frac;
+    const pts = [];
+    for (let i = 0; i < n; i++) {
+      const [x, y] = polarPoint(i, r);
+      pts.push(`${x.toFixed(1)},${y.toFixed(1)}`);
+    }
+    const ringPoly = document.createElementNS(SVG_NS, 'polygon');
+    ringPoly.setAttribute('points', pts.join(' '));
+    ringPoly.setAttribute('fill', 'none');
+    ringPoly.setAttribute('stroke', 'var(--border)');
+    ringPoly.setAttribute('stroke-width', frac === 1.0 ? '1.4' : '1');
+    svg.appendChild(ringPoly);
+  }
+
+  // Radial spokes + perimeter labels
+  const dataPts = [];
+  const vertices = [];
+  for (let i = 0; i < n; i++) {
+    const p = list[i];
+    const [ex, ey] = polarPoint(i, maxR);
+    const spoke = document.createElementNS(SVG_NS, 'line');
+    spoke.setAttribute('x1', String(cx));
+    spoke.setAttribute('y1', String(cy));
+    spoke.setAttribute('x2', ex.toFixed(1));
+    spoke.setAttribute('y2', ey.toFixed(1));
+    spoke.setAttribute('stroke', 'var(--border)');
+    spoke.setAttribute('stroke-width', '1');
+    svg.appendChild(spoke);
+
+    const elo = Number(p.avg_elo || 1000);
+    const norm = Math.max(0.14, Math.min(1.0, (elo - 600) / 1000));
+    const [dx, dy] = polarPoint(i, maxR * norm);
+    dataPts.push(`${dx.toFixed(1)},${dy.toFixed(1)}`);
+    vertices.push({ x: dx, y: dy, p, elo });
+
+    const [lx, ly] = polarPoint(i, maxR + 28);
+    const label = document.createElementNS(SVG_NS, 'text');
+    label.setAttribute('x', lx.toFixed(1));
+    label.setAttribute('y', ly.toFixed(1));
+    label.setAttribute('fill', 'var(--muted)');
+    label.setAttribute('font-size', '11');
+    label.setAttribute('font-weight', '600');
+    label.setAttribute('dominant-baseline', 'middle');
+    const cosA = Math.cos((-Math.PI / 2) + (i * 2 * Math.PI) / n);
+    if (cosA > 0.25) label.setAttribute('text-anchor', 'start');
+    else if (cosA < -0.25) label.setAttribute('text-anchor', 'end');
+    else label.setAttribute('text-anchor', 'middle');
+    label.textContent = shortenPillarLabel(p.name);
+    svg.appendChild(label);
+  }
+
+  // Filled Elo polygon
+  const poly = document.createElementNS(SVG_NS, 'polygon');
+  poly.setAttribute('points', dataPts.join(' '));
+  poly.setAttribute('fill', 'var(--accent)');
+  poly.setAttribute('fill-opacity', '0.22');
+  poly.setAttribute('stroke', 'var(--accent)');
+  poly.setAttribute('stroke-width', '2.2');
+  svg.appendChild(poly);
+
+  // Vertex markers with tooltips
+  for (const v of vertices) {
+    const dot = document.createElementNS(SVG_NS, 'circle');
+    dot.setAttribute('cx', v.x.toFixed(1));
+    dot.setAttribute('cy', v.y.toFixed(1));
+    dot.setAttribute('r', '4.5');
+    const color = (v.p.weak_point_count > 0 || v.elo < 950)
+      ? 'var(--warn)'
+      : (v.elo >= 1100 ? 'var(--ok)' : 'var(--accent-2)');
+    dot.setAttribute('fill', color);
+    dot.setAttribute('stroke', 'var(--bg-card)');
+    dot.setAttribute('stroke-width', '1.5');
+    const tip = document.createElementNS(SVG_NS, 'title');
+    tip.textContent = `${v.p.name}: Elo ${v.elo.toFixed(0)} · R=${v.p.avg_retrievability_pct}% · Due ${v.p.due_count} · Weak ${v.p.weak_point_count}`;
+    dot.appendChild(tip);
+    svg.appendChild(dot);
+  }
+
+  host.appendChild(svg);
+}
+
+function renderMentorKpis(stats) {
+  const host = document.getElementById('mentor-kpis');
+  if (!host) return;
+  host.textContent = '';
+  const passPct = (stats && stats.pass_rate_7d !== null && stats.pass_rate_7d !== undefined)
+    ? (Math.round(Number(stats.pass_rate_7d) * 100) + '%')
+    : '—';
+  const cards = [
+    { label: 'Avg Elo Mastery', val: String(Math.round(Number(stats.avg_elo || 1000))), sub: `${stats.total_cards || 0} active FSRS-6 cards` },
+    { label: 'Due Cards', val: String(stats.due_cards || 0), sub: `${stats.unresolved_weak_points || 0} unresolved weak point(s)` },
+    { label: '7d Pass Rate', val: passPct, sub: `${stats.reviews_7d || 0} review(s) in last 7 days` },
+    { label: 'Blind Spots', val: String(stats.blind_spots_count || 0), sub: 'Concepts with confidence bias > 0.25' },
+  ];
+  for (const m of cards) {
+    const card = document.createElement('div');
+    card.className = 'card';
+    const lbl = document.createElement('div');
+    lbl.className = 'row-sub';
+    lbl.textContent = m.label;
+    const val = document.createElement('div');
+    val.className = 'metric-val';
+    val.textContent = m.val;
+    const sub = document.createElement('div');
+    sub.className = 'metric-sub';
+    sub.textContent = m.sub;
+    card.appendChild(lbl);
+    card.appendChild(val);
+    card.appendChild(sub);
+    host.appendChild(card);
+  }
+}
+
+function renderMentorPillars(pillars) {
+  const host = document.getElementById('mentor-pillar-list');
+  if (!host) return;
+  host.textContent = '';
+  const list = Array.isArray(pillars) ? pillars : [];
+  if (!list.length) {
+    const empty = document.createElement('div');
+    empty.className = 'row-sub';
+    empty.textContent = 'No pillars available.';
+    host.appendChild(empty);
+    return;
+  }
+  for (const p of list) {
+    const row = document.createElement('div');
+    row.className = 'row';
+    const left = document.createElement('div');
+    left.className = 'row-left';
+    const title = document.createElement('div');
+    title.className = 'row-title';
+    title.textContent = String(p.name || '');
+    const sub = document.createElement('div');
+    sub.className = 'row-sub';
+    sub.textContent = `R=${p.avg_retrievability_pct}% · ${p.concept_count} concepts · ${p.due_count} due · ${p.weak_point_count} weak`;
+    left.appendChild(title);
+    left.appendChild(sub);
+
+    const badge = document.createElement('span');
+    badge.className = 'badge ' + (Number(p.avg_elo) < 950 || p.weak_point_count > 0 ? 'warn' : 'ok');
+    badge.textContent = 'Elo ' + Math.round(Number(p.avg_elo || 1000));
+
+    row.appendChild(left);
+    row.appendChild(badge);
+    host.appendChild(row);
+  }
+}
+
+function renderMentorBlindSpots(items) {
+  const host = document.getElementById('mentor-blind-spots');
+  if (!host) return;
+  host.textContent = '';
+  const list = Array.isArray(items) ? items : [];
+  if (!list.length) {
+    const empty = document.createElement('div');
+    empty.className = 'row-sub';
+    empty.textContent = 'No overconfidence blind spots detected right now.';
+    host.appendChild(empty);
+    return;
+  }
+  for (const b of list) {
+    const row = document.createElement('div');
+    row.className = 'row';
+    const left = document.createElement('div');
+    left.className = 'row-left';
+    const title = document.createElement('div');
+    title.className = 'row-title';
+    title.textContent = String(b.title || b.concept_id || '');
+    const sub = document.createElement('div');
+    sub.className = 'row-sub';
+    sub.textContent = `${b.pillar || ''} · Elo ${Math.round(Number(b.elo_mastery || 1000))} · ${b.review_count || 0} review(s)`;
+    left.appendChild(title);
+    left.appendChild(sub);
+
+    const badge = document.createElement('span');
+    badge.className = 'badge danger';
+    badge.textContent = `Bias +${Number(b.confidence_bias || 0).toFixed(2)}`;
+
+    row.appendChild(left);
+    row.appendChild(badge);
+    host.appendChild(row);
+  }
+}
+
+function renderMentorDueCards(cards) {
+  const host = document.getElementById('mentor-due-cards');
+  const subEl = document.getElementById('mentor-due-sub');
+  if (!host) return;
+  host.textContent = '';
+  const list = Array.isArray(cards) ? cards : [];
+  if (subEl) subEl.textContent = `${list.length} due card(s) shown`;
+
+  if (!list.length) {
+    const empty = document.createElement('div');
+    empty.className = 'row-sub';
+    empty.textContent = 'Sab FSRS-6 cards fresh hain! Koi due card abhi pending nahi hai.';
+    host.appendChild(empty);
+    return;
+  }
+
+  for (const c of list) {
+    const item = document.createElement('div');
+    item.className = 'mentor-card-item';
+
+    const header = document.createElement('div');
+    header.style.display = 'flex';
+    header.style.justifyContent = 'space-between';
+    header.style.alignItems = 'center';
+    header.style.gap = '8px';
+    header.style.flexWrap = 'wrap';
+
+    const title = document.createElement('div');
+    title.className = 'row-title';
+    title.textContent = `#${c.id} · ${c.concept_title || c.concept_id}`;
+    header.appendChild(title);
+
+    const badge = document.createElement('span');
+    badge.className = 'badge route-brain';
+    badge.textContent = `${c.pillar || 'Core'} · Elo ${Math.round(Number(c.elo_mastery || 1000))}`;
+    header.appendChild(badge);
+    item.appendChild(header);
+
+    const promptEl = document.createElement('div');
+    promptEl.style.fontSize = '0.88rem';
+    promptEl.textContent = String(c.prompt || '');
+    item.appendChild(promptEl);
+
+    const revealBox = document.createElement('div');
+    revealBox.className = 'mentor-reveal-box';
+    revealBox.style.display = 'none';
+
+    const trickLine = document.createElement('div');
+    const trickStrong = document.createElement('strong');
+    trickStrong.textContent = 'Yaad Rakhne Ka Trick: ';
+    trickLine.appendChild(trickStrong);
+    trickLine.appendChild(document.createTextNode(String(c.memory_trick || '—')));
+    revealBox.appendChild(trickLine);
+
+    const modelLine = document.createElement('div');
+    const modelStrong = document.createElement('strong');
+    modelStrong.textContent = 'Mental Model: ';
+    modelLine.appendChild(modelStrong);
+    modelLine.appendChild(document.createTextNode(String(c.mental_model || '—')));
+    revealBox.appendChild(modelLine);
+    item.appendChild(revealBox);
+
+    const bar = document.createElement('div');
+    bar.className = 'mentor-btn-bar';
+
+    const revealBtn = document.createElement('button');
+    revealBtn.type = 'button';
+    revealBtn.textContent = 'Reveal Trick & Model';
+    revealBtn.addEventListener('click', () => {
+      const hidden = revealBox.style.display === 'none';
+      revealBox.style.display = hidden ? 'flex' : 'none';
+      revealBtn.textContent = hidden ? 'Hide Answer' : 'Reveal Trick & Model';
+    });
+    bar.appendChild(revealBtn);
+
+    const previews = c.interval_previews || {};
+    const ratingDefs = [
+      { rating: 1, label: 'Again', cls: 'mentor-btn-again' },
+      { rating: 2, label: 'Hard', cls: 'mentor-btn-hard' },
+      { rating: 3, label: 'Good', cls: 'mentor-btn-good' },
+      { rating: 4, label: 'Easy', cls: 'mentor-btn-easy' },
+    ];
+    for (const rd of ratingDefs) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = rd.cls;
+      const pv = previews[String(rd.rating)] ? ` (${previews[String(rd.rating)]})` : '';
+      btn.textContent = `${rd.label}${pv}`;
+      btn.addEventListener('click', () => gradeMentorCard(Number(c.id), rd.rating));
+      bar.appendChild(btn);
+    }
+
+    const snoozeBtn = document.createElement('button');
+    snoozeBtn.type = 'button';
+    snoozeBtn.textContent = 'Snooze 4h';
+    snoozeBtn.addEventListener('click', () => snoozeMentorCard(Number(c.id), 4));
+    bar.appendChild(snoozeBtn);
+
+    const suspBtn = document.createElement('button');
+    suspBtn.type = 'button';
+    suspBtn.className = 'danger';
+    suspBtn.textContent = 'Suspend';
+    suspBtn.addEventListener('click', () => suspendMentorCard(Number(c.id), true));
+    bar.appendChild(suspBtn);
+
+    item.appendChild(bar);
+    host.appendChild(item);
+  }
+}
+
+function renderMentorWeakPoints(items) {
+  const host = document.getElementById('mentor-weak-points');
+  if (!host) return;
+  host.textContent = '';
+  const list = Array.isArray(items) ? items : [];
+  if (!list.length) {
+    const empty = document.createElement('div');
+    empty.className = 'row-sub';
+    empty.textContent = 'No unresolved weak points logged yet.';
+    host.appendChild(empty);
+    return;
+  }
+  for (const wp of list) {
+    const row = document.createElement('div');
+    row.className = 'row';
+    const left = document.createElement('div');
+    left.className = 'row-left';
+
+    const title = document.createElement('div');
+    title.className = 'row-title';
+    title.textContent = String(wp.pattern || '');
+    left.appendChild(title);
+
+    const sub = document.createElement('div');
+    sub.className = 'row-sub';
+    sub.textContent = `${wp.concept_title || wp.concept_id} · sev ${wp.severity} · seen ${wp.occurrences}x`;
+    left.appendChild(sub);
+
+    const actions = document.createElement('div');
+    actions.style.display = 'flex';
+    actions.style.alignItems = 'center';
+    actions.style.gap = '6px';
+
+    const sevBadge = document.createElement('span');
+    sevBadge.className = 'badge ' + (Number(wp.severity) >= 3 ? 'danger' : 'warn');
+    sevBadge.textContent = `S${wp.severity}`;
+    actions.appendChild(sevBadge);
+
+    const resBtn = document.createElement('button');
+    resBtn.type = 'button';
+    resBtn.textContent = 'Resolve ✅';
+    resBtn.addEventListener('click', () => resolveMentorWeakPoint(Number(wp.id)));
+    actions.appendChild(resBtn);
+
+    row.appendChild(left);
+    row.appendChild(actions);
+    host.appendChild(row);
+  }
+}
+
+function renderMentorFriction(items) {
+  const host = document.getElementById('mentor-friction-list');
+  if (!host) return;
+  host.textContent = '';
+  const list = Array.isArray(items) ? items : [];
+  if (!list.length) {
+    const empty = document.createElement('div');
+    empty.className = 'row-sub';
+    empty.textContent = 'No pending work-friction suggestions.';
+    host.appendChild(empty);
+    return;
+  }
+  for (const f of list) {
+    const row = document.createElement('div');
+    row.className = 'row';
+    const left = document.createElement('div');
+    left.className = 'row-left';
+
+    const title = document.createElement('div');
+    title.className = 'row-title';
+    title.textContent = `${f.concept_title || f.concept_id || 'Friction'} (${f.hit_count || 1}x)`;
+    left.appendChild(title);
+
+    const sub = document.createElement('div');
+    sub.className = 'row-sub';
+    sub.textContent = String(f.summary || '');
+    left.appendChild(sub);
+
+    const actions = document.createElement('div');
+    actions.style.display = 'flex';
+    actions.style.gap = '6px';
+
+    const addBtn = document.createElement('button');
+    addBtn.type = 'button';
+    addBtn.className = 'primary';
+    addBtn.textContent = 'Add Card ✅';
+    addBtn.addEventListener('click', () => handleMentorFriction(Number(f.id), 'accept'));
+    actions.appendChild(addBtn);
+
+    const disBtn = document.createElement('button');
+    disBtn.type = 'button';
+    disBtn.className = 'danger';
+    disBtn.textContent = 'Dismiss ❌';
+    disBtn.addEventListener('click', () => handleMentorFriction(Number(f.id), 'dismiss'));
+    actions.appendChild(disBtn);
+
+    row.appendChild(left);
+    row.appendChild(actions);
+    host.appendChild(row);
+  }
+}
+
+async function loadMentorRadar() {
+  try {
+    const data = await api('/api/mentor/radar');
+    const subEl = document.getElementById('mentor-status-sub');
+    if (!data.enabled) {
+      if (subEl) subEl.textContent = 'Senior SWE Mentor is disabled in config.yaml (set mentor.enabled: true).';
+      renderMentorKpis(data.stats || {});
+      renderMentorRadarSvg([]);
+      renderMentorPillars([]);
+      renderMentorBlindSpots([]);
+      renderMentorDueCards([]);
+      renderMentorWeakPoints([]);
+      renderMentorFriction([]);
+      return;
+    }
+    const st = data.stats || {};
+    if (subEl) {
+      subEl.textContent = `Active · Avg Elo ${Math.round(Number(st.avg_elo || 1000))} · ${st.due_cards || 0} due · ${st.unresolved_weak_points || 0} weak point(s)`;
+    }
+    renderMentorKpis(st);
+    renderMentorRadarSvg(data.pillars || []);
+    renderMentorPillars(data.pillars || []);
+    renderMentorBlindSpots(data.blind_spots || []);
+    renderMentorDueCards(data.due_cards || []);
+    renderMentorWeakPoints(data.weak_points || []);
+    renderMentorFriction(data.friction_suggestions || []);
+  } catch (e) { toast(e.message, true); }
+}
+
+async function gradeMentorCard(cardId, rating) {
+  try {
+    const data = await api('/api/mentor/review', {
+      method: 'POST',
+      body: JSON.stringify({ card_id: cardId, rating }),
+    });
+    const rev = data.review || {};
+    toast(`Logged · next review in ${rev.next_review_label || 'soon'} (Elo ${rev.elo_after || ''})`);
+    loadMentorRadar();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function snoozeMentorCard(cardId, hours) {
+  try {
+    await api('/api/mentor/card', {
+      method: 'POST',
+      body: JSON.stringify({ action: 'snooze', card_id: cardId, hours }),
+    });
+    toast(`Snoozed card #${cardId} for ${hours}h`);
+    loadMentorRadar();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function suspendMentorCard(cardId, suspend) {
+  try {
+    await api('/api/mentor/card', {
+      method: 'POST',
+      body: JSON.stringify({ action: suspend ? 'suspend' : 'unsuspend', card_id: cardId }),
+    });
+    toast(suspend ? `Suspended card #${cardId}` : `Unsuspended card #${cardId}`);
+    loadMentorRadar();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function logMentorWeakPoint() {
+  const cidEl = document.getElementById('mentor-wp-concept');
+  const patEl = document.getElementById('mentor-wp-pattern');
+  const sevEl = document.getElementById('mentor-wp-severity');
+  const concept_id = (cidEl.value || '').trim();
+  const pattern = (patEl.value || '').trim();
+  const severity = Number(sevEl.value || 2);
+  if (!concept_id || !pattern) {
+    toast('Concept ID aur pattern dono bharo', true);
+    return;
+  }
+  try {
+    await api('/api/mentor/weak-point', {
+      method: 'POST',
+      body: JSON.stringify({ action: 'log', concept_id, pattern, severity }),
+    });
+    patEl.value = '';
+    toast('Weak point logged + targeted FSRS card added');
+    loadMentorRadar();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function resolveMentorWeakPoint(weakPointId) {
+  try {
+    await api('/api/mentor/weak-point', {
+      method: 'POST',
+      body: JSON.stringify({ action: 'resolve', weak_point_id: weakPointId }),
+    });
+    toast(`Resolved weak point #${weakPointId}`);
+    loadMentorRadar();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function handleMentorFriction(suggestionId, action) {
+  try {
+    await api('/api/mentor/friction', {
+      method: 'POST',
+      body: JSON.stringify({ action, suggestion_id: suggestionId }),
+    });
+    toast(action === 'accept' ? 'FSRS-6 card created from friction!' : 'Friction suggestion dismissed');
+    loadMentorRadar();
   } catch (e) { toast(e.message, true); }
 }
 

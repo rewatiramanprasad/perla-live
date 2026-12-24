@@ -57,7 +57,7 @@ VALID_CARD_SOURCES: frozenset[str] = frozenset(
     {"seed", "study", "work_friction", "friction", "vault", "manual", "drill"}
 )
 VALID_REVIEW_CHANNELS: frozenset[str] = frozenset(
-    {"voice_drill", "voice_study", "telegram_quiz", "manual"}
+    {"voice_drill", "voice_study", "telegram_quiz", "manual", "dashboard"}
 )
 
 _RATING_TO_ACTUAL_SCORE: dict[int, float] = {
@@ -1864,3 +1864,245 @@ class MentorStore:
                 conn.commit()
                 self._ensure_permissions()
                 return cur.rowcount > 0
+
+    # ------------------------------------------------------------------
+    # Phase 3: Atomic Resolution, Suspension, Listings & Dashboard Radar Payload
+    # ------------------------------------------------------------------
+
+    def resolve_weak_point(self, weak_point_id: int) -> bool:
+        """Atomically mark an unresolved weak point as resolved and refresh FTS5."""
+        if isinstance(weak_point_id, bool) or not isinstance(weak_point_id, int) or weak_point_id <= 0:
+            raise ValueError(f"weak_point_id must be a positive integer, got {weak_point_id!r}")
+        with self._lock:
+            with closing(self._connect(manual_tx=True)) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    row = conn.execute(
+                        "SELECT concept_id FROM weak_points WHERE id = ? AND resolved = 0",
+                        (weak_point_id,),
+                    ).fetchone()
+                    if row is None:
+                        conn.execute("ROLLBACK")
+                        return False
+                    cid = str(row["concept_id"])
+                    cur = conn.execute(
+                        "UPDATE weak_points SET resolved = 1 WHERE id = ? AND resolved = 0",
+                        (weak_point_id,),
+                    )
+                    if cur.rowcount > 0:
+                        self._sync_concept_fts(conn, cid)
+                    conn.execute("COMMIT")
+                    updated = cur.rowcount > 0
+                except Exception:
+                    conn.execute("ROLLBACK")
+                    raise
+            self._ensure_permissions()
+            return updated
+
+    def set_card_suspended(self, card_id: int, suspended: bool) -> bool:
+        """Atomically suspend or unsuspend a card."""
+        if isinstance(card_id, bool) or not isinstance(card_id, int) or card_id <= 0:
+            raise ValueError(f"card_id must be a positive integer, got {card_id!r}")
+        if not isinstance(suspended, bool):
+            raise ValueError(f"suspended must be a boolean, got {suspended!r}")
+        flag = 1 if suspended else 0
+        with self._lock:
+            with closing(self._connect(manual_tx=True)) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    cur = conn.execute(
+                        "UPDATE cards SET suspended = ? WHERE id = ?",
+                        (flag, card_id),
+                    )
+                    conn.execute("COMMIT")
+                    updated = cur.rowcount > 0
+                except Exception:
+                    conn.execute("ROLLBACK")
+                    raise
+            self._ensure_permissions()
+            return updated
+
+    def list_weak_points(
+        self,
+        limit: int = 30,
+        include_resolved: bool = False,
+    ) -> list[dict[str, Any]]:
+        """List weak points ordered by unresolved/severity/occurrences/recency."""
+        eff_limit = max(1, min(100, int(limit)))
+        where_clause = "" if include_resolved else "WHERE w.resolved = 0"
+        with self._lock:
+            with closing(self._connect()) as conn:
+                rows = conn.execute(
+                    f"""
+                    SELECT
+                        w.id, w.concept_id, c.title AS concept_title, c.pillar,
+                        w.pattern, w.evidence, w.severity, w.occurrences,
+                        w.resolved, w.first_seen_at, w.last_seen_at
+                    FROM weak_points w
+                    JOIN concepts c ON c.id = w.concept_id
+                    {where_clause}
+                    ORDER BY w.resolved ASC, w.severity DESC, w.occurrences DESC, w.last_seen_at DESC, w.id DESC
+                    LIMIT ?
+                    """,
+                    (eff_limit,),
+                ).fetchall()
+                return [
+                    {
+                        "id": int(r["id"]),
+                        "concept_id": str(r["concept_id"]),
+                        "concept_title": str(r["concept_title"]),
+                        "pillar": str(r["pillar"]),
+                        "pattern": str(r["pattern"]),
+                        "evidence": str(r["evidence"]),
+                        "severity": int(r["severity"]),
+                        "occurrences": int(r["occurrences"]),
+                        "resolved": bool(r["resolved"]),
+                        "first_seen_at": str(r["first_seen_at"]),
+                        "last_seen_at": str(r["last_seen_at"]),
+                    }
+                    for r in rows
+                ]
+
+    def list_pending_friction_suggestions(self, limit: int = 20) -> list[dict[str, Any]]:
+        """List pending work-friction suggestions ordered by hit count and recency."""
+        eff_limit = max(1, min(100, int(limit)))
+        with self._lock:
+            with closing(self._connect()) as conn:
+                rows = conn.execute(
+                    """
+                    SELECT
+                        f.id, f.fingerprint, f.concept_id,
+                        COALESCE(c.title, f.concept_id, '') AS concept_title,
+                        COALESCE(c.pillar, '') AS pillar,
+                        f.summary, f.hit_count, f.status,
+                        f.first_hit_at, f.last_hit_at, f.prompted
+                    FROM friction_suggestions f
+                    LEFT JOIN concepts c ON c.id = f.concept_id
+                    WHERE f.status = 'pending'
+                    ORDER BY f.hit_count DESC, f.last_hit_at DESC, f.id DESC
+                    LIMIT ?
+                    """,
+                    (eff_limit,),
+                ).fetchall()
+                return [
+                    {
+                        "id": int(r["id"]),
+                        "fingerprint": str(r["fingerprint"]),
+                        "concept_id": str(r["concept_id"] or ""),
+                        "concept_title": str(r["concept_title"] or ""),
+                        "pillar": str(r["pillar"] or ""),
+                        "summary": str(r["summary"]),
+                        "hit_count": int(r["hit_count"]),
+                        "status": str(r["status"]),
+                        "first_hit_at": str(r["first_hit_at"]),
+                        "last_hit_at": str(r["last_hit_at"]),
+                        "prompted": bool(r["prompted"]),
+                    }
+                    for r in rows
+                ]
+
+    def get_dashboard_radar_payload(
+        self,
+        *,
+        now: Optional[datetime] = None,
+    ) -> dict[str, Any]:
+        """Build structured JSON payload for the Dashboard Mentor & Weakness Radar tab."""
+        now_utc = _utc_now(now)
+        raw_stats = self.get_stats(now=now_utc)
+        raw_pillars = self.get_pillar_radar(now=now_utc)
+        raw_due = self.get_due_cards(limit=15, now=now_utc)
+        weak_points = self.list_weak_points(limit=30, include_resolved=False)
+        friction_suggestions = self.list_pending_friction_suggestions(limit=20)
+
+        with self._lock:
+            with closing(self._connect()) as conn:
+                bs_rows = conn.execute(
+                    """
+                    SELECT id, pillar, title, elo_mastery, confidence_bias, review_count
+                    FROM concepts
+                    WHERE confidence_bias > 0.25
+                    ORDER BY confidence_bias DESC, elo_mastery ASC
+                    LIMIT 15
+                    """
+                ).fetchall()
+                blind_spots = [
+                    {
+                        "concept_id": str(r["id"]),
+                        "title": str(r["title"]),
+                        "pillar": str(r["pillar"]),
+                        "elo_mastery": round(float(r["elo_mastery"]), 1),
+                        "confidence_bias": round(float(r["confidence_bias"]), 3),
+                        "review_count": int(r["review_count"]),
+                    }
+                    for r in bs_rows
+                ]
+
+        pillars_map = {str(p["pillar"]): p for p in raw_pillars}
+        pillars_out: list[dict[str, Any]] = []
+        for pillar_name in PILLARS:
+            p = pillars_map.get(pillar_name)
+            if p is not None:
+                pillars_out.append(
+                    {
+                        "name": pillar_name,
+                        "avg_elo": float(p["avg_elo"]),
+                        "avg_retrievability_pct": round(float(p["avg_retrievability"]) * 100.0, 1),
+                        "concept_count": int(p["concept_count"]),
+                        "due_count": int(p["due_cards"]),
+                        "weak_point_count": int(p["unresolved_weak_points"]),
+                    }
+                )
+            else:
+                pillars_out.append(
+                    {
+                        "name": pillar_name,
+                        "avg_elo": ELO_DEFAULT,
+                        "avg_retrievability_pct": 50.0,
+                        "concept_count": 0,
+                        "due_count": 0,
+                        "weak_point_count": 0,
+                    }
+                )
+
+        due_cards_out: list[dict[str, Any]] = []
+        for c in raw_due:
+            due_cards_out.append(
+                {
+                    "id": int(c["id"]),
+                    "concept_id": str(c["concept_id"]),
+                    "concept_title": str(c.get("concept_title") or c["concept_id"]),
+                    "pillar": str(c.get("pillar") or ""),
+                    "card_type": str(c.get("card_type") or "scenario"),
+                    "bloom_level": int(c.get("bloom_level") or 3),
+                    "elo_mastery": float(c.get("elo_mastery") or ELO_DEFAULT),
+                    "prompt": str(c["prompt"]),
+                    "hint_1": str(c.get("hint_1") or ""),
+                    "hint_2": str(c.get("hint_2") or ""),
+                    "expected_points": list(c.get("expected_points") or []),
+                    "memory_trick": str(c.get("memory_trick") or ""),
+                    "mental_model": str(c.get("mental_model") or ""),
+                    "interval_previews": {
+                        str(k): str(v)
+                        for k, v in (c.get("preview_intervals") or {}).items()
+                    },
+                    "suspended": bool(c.get("suspended", False)),
+                }
+            )
+
+        return {
+            "enabled": True,
+            "stats": {
+                "avg_elo": float(raw_stats["avg_elo"]),
+                "due_cards": int(raw_stats["due_cards"]),
+                "reviews_7d": int(raw_stats["reviews_7d"]),
+                "pass_rate_7d": raw_stats["pass_rate_7d"],
+                "unresolved_weak_points": int(raw_stats["unresolved_weak_points"]),
+                "total_cards": int(raw_stats["cards"]),
+                "blind_spots_count": len(blind_spots),
+            },
+            "pillars": pillars_out,
+            "due_cards": due_cards_out,
+            "weak_points": weak_points,
+            "blind_spots": blind_spots,
+            "friction_suggestions": friction_suggestions,
+        }

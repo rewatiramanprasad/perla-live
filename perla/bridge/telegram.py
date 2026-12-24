@@ -149,6 +149,7 @@ REMOTE_SAFE_BRAIN_TOOLS: frozenset[str] = frozenset(
         "mentor_get_due_cards",
         "mentor_record_review",
         "mentor_create_card",
+        "mentor_roast_code",
     }
 )
 
@@ -279,6 +280,10 @@ _MENTOR_QUIZ_CMD_RE = re.compile(
 _MENTOR_RADAR_CMD_RE = re.compile(
     r"^(?:please\s+|perla\s+)?"
     r"(?:/radar|weakness\s+radar|(?:mere|my)\s+weak\s+points?|weak\s+points?)$",
+    re.IGNORECASE,
+)
+_MENTOR_ROAST_CMD_RE = re.compile(
+    r"^(?:please\s+|perla\s+)?/roast(?:@[A-Za-z0-9_]+)?(?:\s+(?P<code>[\s\S]+))?$",
     re.IGNORECASE,
 )
 _MENTOR_EXPLAIN_ESCAPE_RE = re.compile(
@@ -3116,6 +3121,85 @@ class TelegramBridge:
             "mentor_eval_ack",
         )
 
+    def _handle_mentor_roast_async(
+        self,
+        code: str,
+        *,
+        chat_id: Any,
+        _promoted_job_ids: Optional[list[int]] = None,
+    ) -> tuple[str, str]:
+        """Run privacy-guarded 5-YoE Code Review Roast asynchronously off `_poll_loop`."""
+        from perla.mentor.code_roast import roast_code
+
+        clean_code = (code or "").strip()
+        if not clean_code:
+            return (
+                "Code roast ke liye `/roast` ke baad apna snippet bhejo.\n"
+                "Example:\n`/roast def fetch(u): return requests.get(u).json()`",
+                "mentor_roast",
+            )
+
+        eff_chat_id = str(chat_id if chat_id is not None else self.allowed_chat_id)
+
+        def _brain_roast_fn(prompt: str) -> Optional[str]:
+            if self.brain is None:
+                return None
+            try:
+                res = self.brain.respond(
+                    prompt,
+                    auto_persona=False,
+                    save_to_session=False,
+                    strip_mentor_eval=True,
+                    allow_tools=False,
+                )
+            except TypeError:
+                res = self.brain.respond(prompt, auto_persona=False)
+            if getattr(res, "cancelled", False):
+                return None
+            ans = str(getattr(res, "text", res) or "").strip()
+            return ans or None
+
+        def _work(cancel_event: threading.Event) -> None:
+            if cancel_event.is_set():
+                return
+            roast_res = roast_code(
+                clean_code,
+                mentor_manager=self.mentor_manager,
+                brain_fn=_brain_roast_fn if self.brain is not None else None,
+                log_weak_points=True,
+            )
+            if cancel_event.is_set():
+                return
+            reply_text = str(roast_res.get("roast") or "Code roast unavailable.")
+            self._send_api_message(eff_chat_id, reply_text)
+            self._record_chat_turn(
+                incoming_text="/roast [code snippet]",
+                reply_text=reply_text,
+                is_voice=False,
+                route="mentor_roast",
+            )
+            log_event(
+                "mentor_telegram_code_roast",
+                allowed=bool(roast_res.get("allowed", False)),
+                smell_count=len(roast_res.get("smells") or []),
+                used_llm=bool(roast_res.get("used_llm", False)),
+            )
+
+        ok, job_id, err = self.job_manager.submit_async(
+            chat_id=eff_chat_id,
+            label="mentor_roast",
+            work_fn=_work,
+            defer_ack_signal=(_promoted_job_ids is not None),
+        )
+        if not ok:
+            return (err or "Background worker busy — thodi der mein `/roast` dobara bhejo.", "mentor_roast")
+        if job_id is not None and _promoted_job_ids is not None:
+            _promoted_job_ids.append(job_id)
+        return (
+            "🔍 Code mil gaya! 5 YoE Senior SWE lens se roast ready kar rahi hoon...",
+            "mentor_roast_ack",
+        )
+
     def _process_text_routed(
         self,
         text: str,
@@ -3140,9 +3224,47 @@ class TelegramBridge:
                 "laptop se safe file mangwao ('send file resume.pdf'), "
                 "agy/claude sessions watch, relay, ya prompt karo ('sessions batao', 'watch session 1', 'watch add 2', 'relay session 1 to 2', 'session 1 ko bolo ...'), "
                 "background jobs manage karo ('jobs', 'cancel job 1'), "
+                "Senior SWE mentor use karo ('/quiz', '/radar', '/roast <code>'), "
                 "ya recurring automations set karo ('har roz subah 9 baje weather aur todos telegram par bhej dena').",
                 "local",
             )
+
+        # 1b. Senior SWE Code Review Roast (`/roast <code>`) — strictly passive text audit (never executes!)
+        m_roast = _MENTOR_ROAST_CMD_RE.match(clean)
+        if m_roast:
+            snippet = (m_roast.group("code") or "").strip()
+            if not snippet:
+                return (
+                    "Code roast ke liye `/roast` ke baad apna snippet bhejo.\n"
+                    "Example:\n`/roast def fetch(u): return requests.get(u).json()`",
+                    "mentor_roast",
+                )
+            from perla.mentor.code_roast import roast_code
+
+            def _brain_roast_sync(prompt: str) -> Optional[str]:
+                if self.brain is None:
+                    return None
+                try:
+                    res = self.brain.respond(
+                        prompt,
+                        auto_persona=False,
+                        save_to_session=False,
+                        strip_mentor_eval=True,
+                        allow_tools=False,
+                    )
+                except TypeError:
+                    res = self.brain.respond(prompt, auto_persona=False)
+                if getattr(res, "cancelled", False):
+                    return None
+                return str(getattr(res, "text", res) or "").strip() or None
+
+            roast_res = roast_code(
+                snippet,
+                mentor_manager=self.mentor_manager,
+                brain_fn=_brain_roast_sync if self.brain is not None else None,
+                log_weak_points=True,
+            )
+            return (str(roast_res.get("roast") or "Code roast unavailable."), "mentor_roast")
 
         # 2. Strict Remote SafetyGate (NEVER bypass!)
         safe, block_reason = check_remote_safety(clean)
@@ -3338,6 +3460,15 @@ class TelegramBridge:
         # 1. Instant /start, /help
         if clean.lower() in ("/start", "/help"):
             return self._process_text_routed(clean, chat_id=chat_id)
+
+        # 1b. Async non-blocking Senior SWE Code Review Roast (`/roast <code>`)
+        m_roast_async = _MENTOR_ROAST_CMD_RE.match(clean)
+        if m_roast_async:
+            return self._handle_mentor_roast_async(
+                m_roast_async.group("code") or "",
+                chat_id=eff_chat_id,
+                _promoted_job_ids=_promoted_job_ids,
+            )
 
         # 2. Enforce strict Remote SafetyGate BEFORE launching any async job!
         safe, block_reason = check_remote_safety(clean)
