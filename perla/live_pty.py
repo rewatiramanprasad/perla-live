@@ -69,7 +69,12 @@ from perla.brain import StandaloneBrain, is_standalone_backend
 from perla.brain.providers import load_secrets_env, resolve_provider_chain
 from perla.brain.streaming_client import OpenAICompatStreamingClient
 from perla.brain.tools import BrainToolRegistry
-from perla.bridge import TelegramBridge, build_bridge_from_config, is_agy_failure_response
+from perla.bridge import (
+    TelegramBridge,
+    build_bridge_from_config,
+    is_agy_failure_response,
+    resolve_telegram_credentials,
+)
 from perla.bridge.telegram import run_agy_headless_query
 from perla.config import (
     PerlaConfig,
@@ -8215,6 +8220,42 @@ def apply_cli_overrides(config: PerlaConfig, args: argparse.Namespace) -> PerlaC
     return config
 
 
+def auto_enable_configured_telegram(
+    config: PerlaConfig,
+    args: argparse.Namespace,
+    *,
+    credentials_fn: Callable[..., tuple[str, str]] = resolve_telegram_credentials,
+) -> PerlaConfig:
+    """Auto-enable Telegram bridge on plain `perla-live` launch when credentials exist.
+
+    Respects `--no-telegram-bridge` (`args.telegram_bridge is False`) strictly, and leaves
+    explicit `--telegram-bridge` or already-enabled config untouched.
+    """
+    if getattr(args, "telegram_bridge", None) is not None or config.bridge.telegram.enabled:
+        return config
+    try:
+        sig = inspect.signature(credentials_fn)
+        accepts_secrets_path = "secrets_path" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+        if accepts_secrets_path:
+            bot_token, allowed_chat_id = credentials_fn(
+                secrets_path=config.brain.secrets_file
+            )
+        else:
+            bot_token, allowed_chat_id = credentials_fn()
+    except Exception as exc:
+        logger.debug("Skipping Telegram credential auto-detect: %s", exc)
+        return config
+    if str(bot_token or "").strip() and str(allowed_chat_id or "").strip():
+        config.bridge.telegram.enabled = True
+        logger.info(
+            "Auto-enabled Telegram bridge from configured credentials "
+            "(pass --no-telegram-bridge to disable for this run)."
+        )
+    return config
+
+
 def main() -> None:
     args = _build_arg_parser().parse_args()
 
@@ -8224,6 +8265,7 @@ def main() -> None:
     )
     base_dir = resolve_base_dir(config_path)
     config = apply_cli_overrides(load_config(str(config_path)), args)
+    config = auto_enable_configured_telegram(config, args)
 
     backend = resolve_launch_backend(args.backend, config, headless=bool(args.headless))
     app = PerlaLivePTY(

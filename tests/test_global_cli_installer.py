@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import stat
 import subprocess
@@ -10,7 +11,12 @@ from pathlib import Path
 
 import pytest
 
-from perla.config import resolve_base_dir, resolve_default_config_path
+from perla.config import PerlaConfig, resolve_base_dir, resolve_default_config_path
+from perla.live_pty import (
+    _build_arg_parser,
+    apply_cli_overrides,
+    auto_enable_configured_telegram,
+)
 from perla.setup_wizard import run_setup_wizard
 from perla.utils.global_cli import (
     GLOBAL_COMMANDS,
@@ -616,3 +622,92 @@ class TestInstallersAndCliWiring:
             assert proc.returncode == 0, proc.stderr
             for flag in expected_flags:
                 assert flag in proc.stdout
+
+
+class TestTelegramAutoEnableOnLaunch:
+    def test_plain_launch_auto_enables_telegram_when_credentials_exist(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ):
+        parser = _build_arg_parser()
+        args = parser.parse_args([])
+        assert args.telegram_bridge is None
+
+        # Real secrets.env path via config.brain.secrets_file
+        monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
+        monkeypatch.delenv("TELEGRAM_ALLOWED_CHAT_ID", raising=False)
+        secrets_file = tmp_path / "secrets.env"
+        secrets_file.write_text(
+            "TELEGRAM_BOT_TOKEN=123456:ABC-real-test-token\n"
+            "TELEGRAM_ALLOWED_CHAT_ID=987654321\n",
+            encoding="utf-8",
+        )
+
+        cfg = PerlaConfig()
+        cfg.bridge.telegram.enabled = False
+        cfg.brain.secrets_file = str(secrets_file)
+
+        with caplog.at_level(logging.INFO, logger="perla_live"):
+            apply_cli_overrides(cfg, args)
+            assert cfg.bridge.telegram.enabled is False
+            auto_enable_configured_telegram(cfg, args)
+
+        assert cfg.bridge.telegram.enabled is True
+        assert any("Auto-enabled Telegram bridge" in r.message for r in caplog.records)
+
+    def test_plain_launch_keeps_telegram_disabled_when_credentials_missing(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        parser = _build_arg_parser()
+        args = parser.parse_args([])
+        monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
+        monkeypatch.delenv("TELEGRAM_ALLOWED_CHAT_ID", raising=False)
+
+        # Missing secrets file
+        cfg_missing = PerlaConfig()
+        cfg_missing.bridge.telegram.enabled = False
+        cfg_missing.brain.secrets_file = str(tmp_path / "missing_secrets.env")
+        apply_cli_overrides(cfg_missing, args)
+        auto_enable_configured_telegram(cfg_missing, args)
+        assert cfg_missing.bridge.telegram.enabled is False
+
+        # Partial credentials (token only or chat_id only) must NOT auto-enable
+        for pair in (("", ""), ("123456:token-only", ""), ("", "987654321")):
+            cfg_partial = PerlaConfig()
+            cfg_partial.bridge.telegram.enabled = False
+            apply_cli_overrides(cfg_partial, args)
+            auto_enable_configured_telegram(
+                cfg_partial, args, credentials_fn=lambda p=pair: p
+            )
+            assert cfg_partial.bridge.telegram.enabled is False
+
+    def test_no_telegram_bridge_strictly_disables_even_when_credentials_exist(self):
+        parser = _build_arg_parser()
+        args = parser.parse_args(["--no-telegram-bridge"])
+        assert args.telegram_bridge is False
+
+        called: list[bool] = []
+
+        def _present_creds() -> tuple[str, str]:
+            called.append(True)
+            return ("123456:ABC-token", "987654321")
+
+        # Disabled in config + --no-telegram-bridge -> stays False
+        cfg_off = PerlaConfig()
+        cfg_off.bridge.telegram.enabled = False
+        apply_cli_overrides(cfg_off, args)
+        auto_enable_configured_telegram(cfg_off, args, credentials_fn=_present_creds)
+        assert cfg_off.bridge.telegram.enabled is False
+        assert called == []
+
+        # Enabled in config + --no-telegram-bridge -> forced False
+        cfg_on = PerlaConfig()
+        cfg_on.bridge.telegram.enabled = True
+        apply_cli_overrides(cfg_on, args)
+        auto_enable_configured_telegram(cfg_on, args, credentials_fn=_present_creds)
+        assert cfg_on.bridge.telegram.enabled is False
+        assert called == []
