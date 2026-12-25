@@ -20,10 +20,16 @@ from dataclasses import dataclass
 from html.parser import HTMLParser
 from typing import Optional
 
-from perla.actions.commands import has_accessibility_permission
 from perla.utils.subprocess_utils import win_no_window_kwargs
 
 logger = logging.getLogger(__name__)
+
+
+def has_accessibility_permission() -> bool:
+    """Lazy proxy to avoid a top-level utils -> actions -> brain -> memory -> utils import cycle."""
+    from perla.actions.commands import has_accessibility_permission as _has_accessibility_permission
+
+    return _has_accessibility_permission()
 
 _VIDEO_TRIGGER_PATTERNS = (
     r"\b(?:is|yeh|ye)\s+(?:youtube\s+)?video\s+(?:ko\s+)?(?:summarize|summarise|explain|samjhao|samjha\s+do)\b",

@@ -27,7 +27,6 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Callable, Optional
 
-from perla.utils.context import is_sensitive_url
 from perla.utils.logging_manager import log_event
 
 logger = logging.getLogger(__name__)
@@ -266,6 +265,8 @@ _PAGE_URL_RE = re.compile(r"(?im)^\s*(?:[-*]\s*)?Page\s+URL\s*:\s*([^\s<>\"']+)"
 
 def is_blocked_browser_url(url: str, *, resolve_dns: bool = True) -> bool:
     """Layer 1 SSRF & sensitive-URL check (banking, password managers, localhost, RFC1918, link-local, DNS)."""
+    from perla.utils.context import is_sensitive_url
+
     raw = (url or "").strip()
     if not raw:
         return True

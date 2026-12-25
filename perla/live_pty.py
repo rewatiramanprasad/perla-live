@@ -5836,8 +5836,8 @@ class PerlaLivePTY:
                     continue
 
                 # 2) Ultra-low-CPU standby waiting for "Hey Perla"
-                #    Mode A: Streaming KWS (.onnx) -> 80ms frame scoring + zero 0.75s silence wait!
-                #    Mode B: Automatic fallback -> 320ms pre-roll + auto-resetting Silero VAD + Whisper wake
+                #    Mode A: Hybrid Streaming KWS (.onnx) -> instant 80ms frame fast-path + Silero VAD/STT safety-net fallback
+                #    Mode B: Pure Silero VAD + fast Whisper/Apple Speech wake check (~0.3% idle CPU)
                 chunk = self.capture.read_chunk()
                 if chunk is None:
                     now_idle = time.monotonic()
@@ -5864,121 +5864,188 @@ class PerlaLivePTY:
                 if len(wake_pre_roll) > max_wake_pre_roll:
                     wake_pre_roll.pop(0)
 
+                kws_triggered_res = None
+                kws_handoff_pre_roll: Optional[list[np.ndarray]] = None
+                wake_starved = False
+                recorded: list[np.ndarray] = []
+                speech_elapsed = 0.0
+                silence_elapsed = 0.0
+
                 if self.kws.is_ready:
                     kws_res = self.kws.process_frame_detailed(chunk)
-                    if not kws_res.triggered:
-                        if (
-                            self._has_inflight_query()
-                            and conv_cfg.continuous_mode
-                            and self.modes.allow_follow_up
-                            and not bool(getattr(self.playback, "is_playing", False))
-                            and self._is_speech_chunk(
-                                chunk,
-                                rms_threshold=wake_cfg.speech_threshold,
-                                vad_threshold=conv_cfg.vad_threshold,
-                                use_vad=True,
-                            )
-                        ):
-                            idle_silence_chunks = 0
-                            handoff_pre_roll = list(wake_pre_roll)
-                            wake_pre_roll.clear()
-                            inflight_silence = compute_inflight_silence_duration(
-                                conv_cfg.silence_duration
-                            )
-                            audio = self._record_utterance(
-                                wait_timeout=inflight_silence,
-                                silence_duration=inflight_silence,
-                                initial_chunks=handoff_pre_roll,
-                                patient_mode=True,
-                            )
-                            if audio is None:
-                                continue
-                            if not self._check_owner_voiceprint(
-                                audio, sr, context="inflight_continuation"
-                            ):
-                                continue
-                            preview = self._last_stream_final
-                            fin_ms = self._last_stream_finalize_ms or 0.0
-                            self._hud(
-                                "processing",
-                                "Perla · Transcribing...",
-                                preview or "Typing your prompt...",
-                            )
-                            stt_t0 = time.monotonic()
-                            query = self._transcribe_utterance(
-                                audio, sample_rate=sr, stream_final=preview
-                            )
-                            query_stt_ms = fin_ms + (time.monotonic() - stt_t0) * 1000.0
-                            if not query:
-                                self._restore_inflight_hud()
-                                continue
-                            if is_inflight_cancel_or_sleep(query):
-                                self._abort_inflight_and_sleep()
-                                continue
-                            if is_self_echo(
-                                query,
-                                self._last_spoken_text,
-                                time.monotonic() - self._last_spoken_at,
-                            ):
-                                self._restore_inflight_hud()
-                                continue
-                            w_matched, w_rem = match_wake_phrase(
-                                query, phrase=wake_cfg.phrase, aliases=wake_cfg.aliases
-                            )
-                            if w_matched:
-                                query = w_rem
-                            if not query:
-                                self._restore_inflight_hud()
-                                continue
-                            if is_inflight_cancel_or_sleep(query):
-                                self._abort_inflight_and_sleep()
-                                continue
-                            if self._handle_quick_command(query):
-                                continue
-                            if not is_substantive_supersede(query):
-                                logger.debug(
-                                    "Dropped non-substantive in-flight fragment: %r",
-                                    query,
-                                )
-                                self._restore_inflight_hud()
-                                continue
-                            self._dispatch_user_query(query, stt_ms=query_stt_ms)
-                            continue
+                    if kws_res.triggered:
+                        kws_triggered_res = kws_res
+                        kws_handoff_pre_roll = list(wake_pre_roll)
+                        wake_pre_roll.clear()
+
+                if kws_triggered_res is None:
+                    if not self._is_speech_chunk(
+                        chunk,
+                        rms_threshold=wake_cfg.speech_threshold,
+                        vad_threshold=conv_cfg.vad_threshold,
+                        use_vad=True,
+                    ):
                         idle_silence_chunks += 1
                         if idle_silence_chunks >= vad_reset_chunks:
+                            self.vad.reset()
                             idle_silence_chunks = 0
                             last_idle_check_ts = time.monotonic()
                             self._maybe_unload_idle_stt()
                         continue
 
                     idle_silence_chunks = 0
+                    if (
+                        self._has_inflight_query()
+                        and conv_cfg.continuous_mode
+                        and self.modes.allow_follow_up
+                        and not bool(getattr(self.playback, "is_playing", False))
+                        and (self.kws.is_ready or conv_cfg.silence_duration >= 0.50)
+                    ):
+                        handoff_pre_roll = list(wake_pre_roll)
+                        wake_pre_roll.clear()
+                        inflight_silence = compute_inflight_silence_duration(
+                            conv_cfg.silence_duration
+                        )
+                        audio = self._record_utterance(
+                            wait_timeout=inflight_silence,
+                            silence_duration=inflight_silence,
+                            initial_chunks=handoff_pre_roll,
+                            patient_mode=True,
+                        )
+                        if audio is None:
+                            continue
+                        if not self._check_owner_voiceprint(
+                            audio, sr, context="inflight_continuation"
+                        ):
+                            continue
+                        preview = self._last_stream_final
+                        fin_ms = self._last_stream_finalize_ms or 0.0
+                        self._hud(
+                            "processing",
+                            "Perla · Transcribing...",
+                            preview or "Typing your prompt...",
+                        )
+                        stt_t0 = time.monotonic()
+                        query = self._transcribe_utterance(
+                            audio, sample_rate=sr, stream_final=preview
+                        )
+                        query_stt_ms = fin_ms + (time.monotonic() - stt_t0) * 1000.0
+                        if not query:
+                            self._restore_inflight_hud()
+                            continue
+                        if is_inflight_cancel_or_sleep(query):
+                            self._abort_inflight_and_sleep()
+                            continue
+                        if is_self_echo(
+                            query,
+                            self._last_spoken_text,
+                            time.monotonic() - self._last_spoken_at,
+                        ):
+                            self._restore_inflight_hud()
+                            continue
+                        w_matched, w_rem = match_wake_phrase(
+                            query, phrase=wake_cfg.phrase, aliases=wake_cfg.aliases
+                        )
+                        if w_matched:
+                            query = w_rem
+                        if not query:
+                            self._restore_inflight_hud()
+                            continue
+                        if is_inflight_cancel_or_sleep(query):
+                            self._abort_inflight_and_sleep()
+                            continue
+                        if self._handle_quick_command(query):
+                            continue
+                        if not is_substantive_supersede(query):
+                            logger.debug(
+                                "Dropped non-substantive in-flight fragment: %r",
+                                query,
+                            )
+                            self._restore_inflight_hud()
+                            continue
+                        self._dispatch_user_query(query, stt_ms=query_stt_ms)
+                        continue
+
+                    recorded = list(wake_pre_roll)
+                    wake_pre_roll.clear()
+                    speech_elapsed = len(recorded) * chunk_sec
+                    silence_elapsed = 0.0
+                    wake_wall_start = time.monotonic()
+                    last_nxt_ts = wake_wall_start
+                    while (
+                        not self._stop_event.is_set()
+                        and not self._muted_event.is_set()
+                        and not self._ptt_event.is_set()
+                        and not self._dictate_event.is_set()
+                        and not self._is_speaking.is_set()
+                        and speech_elapsed < 12.0
+                    ):
+                        nxt = self.capture.read_chunk()
+                        if nxt is None:
+                            now_w = time.monotonic()
+                            if (now_w - last_nxt_ts) >= 2.5 or (now_w - wake_wall_start) >= 14.0:
+                                logger.warning(
+                                    "Capture starved in standby wake recording (no_chunk=%.2fs, wall=%.2fs); returning to standby",
+                                    now_w - last_nxt_ts,
+                                    now_w - wake_wall_start,
+                                )
+                                wake_starved = True
+                                break
+                            time.sleep(0.01)
+                            continue
+                        last_nxt_ts = time.monotonic()
+                        recorded.append(nxt)
+                        speech_elapsed += chunk_sec
+                        # Keep feeding streaming KWS during speech capture so instant 80ms
+                        # wake/sleep/stop triggers immediately without waiting for end-silence!
+                        if self.kws.is_ready:
+                            mid_kws = self.kws.process_frame_detailed(nxt)
+                            if mid_kws.triggered:
+                                kws_triggered_res = mid_kws
+                                kws_handoff_pre_roll = recorded[-max_wake_pre_roll:]
+                                break
+                        if self._is_speech_chunk(
+                            nxt,
+                            rms_threshold=wake_cfg.speech_threshold,
+                            vad_threshold=conv_cfg.vad_threshold,
+                            use_vad=True,
+                        ):
+                            silence_elapsed = 0.0
+                        else:
+                            silence_elapsed += chunk_sec
+                            if silence_elapsed >= wake_cfg.end_silence_seconds:
+                                break
+
+                    self.vad.reset()
+
+                if kws_triggered_res is not None:
+                    idle_silence_chunks = 0
                     self._consecutive_empty_follow_ups = 0
                     self._reset_turn_timing()
-                    handoff_pre_roll = list(wake_pre_roll)
-                    wake_pre_roll.clear()
+                    handoff_pre_roll = list(kws_handoff_pre_roll or [])
                     logger.info(
                         "Streaming KWS triggered (engine=%s, action=%s, keyword=%r, score=%.3f)",
                         self.kws.active_engine,
-                        kws_res.action,
-                        kws_res.keyword,
-                        kws_res.score,
+                        kws_triggered_res.action,
+                        kws_triggered_res.keyword,
+                        kws_triggered_res.score,
                     )
                     log_event(
                         "kws_wake",
                         engine=self.kws.active_engine,
-                        action=kws_res.action,
-                        keyword=kws_res.keyword,
-                        score=round(kws_res.score, 3),
+                        action=kws_triggered_res.action,
+                        keyword=kws_triggered_res.keyword,
+                        score=round(kws_triggered_res.score, 3),
                     )
-                    if kws_res.action in ("sleep", "stop"):
+                    if kws_triggered_res.action in ("sleep", "stop"):
                         if handoff_pre_roll and self.voiceprint.enabled:
                             if not self._check_owner_voiceprint(
                                 np.concatenate(handoff_pre_roll),
                                 sr,
-                                context=f"kws_{kws_res.action}",
+                                context=f"kws_{kws_triggered_res.action}",
                             ):
                                 continue
-                        if kws_res.action == "sleep":
+                        if kws_triggered_res.action == "sleep":
                             self._abort_inflight_and_sleep()
                         else:
                             self.trigger_stop_now()
@@ -6024,137 +6091,6 @@ class PerlaLivePTY:
                     self._dispatch_user_query(query, stt_ms=query_stt_ms)
                     continue
 
-                if not self._is_speech_chunk(
-                    chunk,
-                    rms_threshold=wake_cfg.speech_threshold,
-                    vad_threshold=conv_cfg.vad_threshold,
-                    use_vad=True,
-                ):
-                    idle_silence_chunks += 1
-                    if idle_silence_chunks >= vad_reset_chunks:
-                        self.vad.reset()
-                        idle_silence_chunks = 0
-                        last_idle_check_ts = time.monotonic()
-                        self._maybe_unload_idle_stt()
-                    continue
-
-                idle_silence_chunks = 0
-                if (
-                    self._has_inflight_query()
-                    and conv_cfg.continuous_mode
-                    and self.modes.allow_follow_up
-                    and not bool(getattr(self.playback, "is_playing", False))
-                    and conv_cfg.silence_duration >= 0.50
-                ):
-                    handoff_pre_roll = list(wake_pre_roll)
-                    wake_pre_roll.clear()
-                    inflight_silence = compute_inflight_silence_duration(
-                        conv_cfg.silence_duration
-                    )
-                    audio = self._record_utterance(
-                        wait_timeout=inflight_silence,
-                        silence_duration=inflight_silence,
-                        initial_chunks=handoff_pre_roll,
-                        patient_mode=True,
-                    )
-                    if audio is None:
-                        continue
-                    if not self._check_owner_voiceprint(
-                        audio, sr, context="inflight_continuation"
-                    ):
-                        continue
-                    preview = self._last_stream_final
-                    fin_ms = self._last_stream_finalize_ms or 0.0
-                    self._hud(
-                        "processing",
-                        "Perla · Transcribing...",
-                        preview or "Typing your prompt...",
-                    )
-                    stt_t0 = time.monotonic()
-                    query = self._transcribe_utterance(
-                        audio, sample_rate=sr, stream_final=preview
-                    )
-                    query_stt_ms = fin_ms + (time.monotonic() - stt_t0) * 1000.0
-                    if not query:
-                        self._restore_inflight_hud()
-                        continue
-                    if is_inflight_cancel_or_sleep(query):
-                        self._abort_inflight_and_sleep()
-                        continue
-                    if is_self_echo(
-                        query,
-                        self._last_spoken_text,
-                        time.monotonic() - self._last_spoken_at,
-                    ):
-                        self._restore_inflight_hud()
-                        continue
-                    w_matched, w_rem = match_wake_phrase(
-                        query, phrase=wake_cfg.phrase, aliases=wake_cfg.aliases
-                    )
-                    if w_matched:
-                        query = w_rem
-                    if not query:
-                        self._restore_inflight_hud()
-                        continue
-                    if is_inflight_cancel_or_sleep(query):
-                        self._abort_inflight_and_sleep()
-                        continue
-                    if self._handle_quick_command(query):
-                        continue
-                    if not is_substantive_supersede(query):
-                        logger.debug(
-                            "Dropped non-substantive in-flight fragment: %r",
-                            query,
-                        )
-                        self._restore_inflight_hud()
-                        continue
-                    self._dispatch_user_query(query, stt_ms=query_stt_ms)
-                    continue
-
-                recorded = list(wake_pre_roll)
-                wake_pre_roll.clear()
-                speech_elapsed = len(recorded) * chunk_sec
-                silence_elapsed = 0.0
-                wake_wall_start = time.monotonic()
-                last_nxt_ts = wake_wall_start
-                wake_starved = False
-                while (
-                    not self._stop_event.is_set()
-                    and not self._muted_event.is_set()
-                    and not self._ptt_event.is_set()
-                    and not self._dictate_event.is_set()
-                    and not self._is_speaking.is_set()
-                    and speech_elapsed < 12.0
-                ):
-                    nxt = self.capture.read_chunk()
-                    if nxt is None:
-                        now_w = time.monotonic()
-                        if (now_w - last_nxt_ts) >= 2.5 or (now_w - wake_wall_start) >= 14.0:
-                            logger.warning(
-                                "Capture starved in standby wake recording (no_chunk=%.2fs, wall=%.2fs); returning to standby",
-                                now_w - last_nxt_ts,
-                                now_w - wake_wall_start,
-                            )
-                            wake_starved = True
-                            break
-                        time.sleep(0.01)
-                        continue
-                    last_nxt_ts = time.monotonic()
-                    recorded.append(nxt)
-                    speech_elapsed += chunk_sec
-                    if self._is_speech_chunk(
-                        nxt,
-                        rms_threshold=wake_cfg.speech_threshold,
-                        vad_threshold=conv_cfg.vad_threshold,
-                        use_vad=True,
-                    ):
-                        silence_elapsed = 0.0
-                    else:
-                        silence_elapsed += chunk_sec
-                        if silence_elapsed >= wake_cfg.end_silence_seconds:
-                            break
-
-                self.vad.reset()
                 if wake_starved:
                     if (
                         not self._muted_event.is_set()
@@ -6239,6 +6175,21 @@ class PerlaLivePTY:
                     if wake_stt_ms > 400:
                         self.capture.drain_keep_tail(4)
                     continue
+
+                if self.kws.is_ready:
+                    logger.info(
+                        "Hybrid wake fallback caught %r via STT (kws_engine=%s missed)",
+                        wake_cfg.phrase,
+                        self.kws.active_engine,
+                    )
+                    log_event(
+                        "kws_speech_fallback_wake",
+                        engine=self.kws.active_engine,
+                        stt_ms=round(wake_stt_ms, 1),
+                        one_breath=bool(remainder),
+                    )
+                    if hasattr(self.kws, "reset"):
+                        self.kws.reset()
 
                 if remainder:
                     self._consecutive_empty_follow_ups = 0

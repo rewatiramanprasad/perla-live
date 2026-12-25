@@ -21,9 +21,9 @@ wake:
   model: "hey_perla"
   threshold: 0.5
   inference_framework: "onnx"
-  # Streaming KWS engine: "auto" (sherpa-onnx if present, else openWakeWord, else Whisper),
-  # "sherpa" (zero-training plain-text ~/.perla/keywords.txt), "openwakeword", or "whisper".
-  kws_engine: "auto"
+  # Streaming KWS engine: "whisper" (Silero VAD + fast Apple en_IN SpeechAnalyzer/Whisper wake — best Hinglish/Indian English accuracy),
+  # "auto" (uses sherpa-onnx/openWakeWord + hybrid speech fallback), "sherpa" (zero-training ~/.perla/keywords.txt), or "openwakeword".
+  kws_engine: "whisper"
   keywords_file: "~/.perla/keywords.txt"
   sherpa_kws_model_dir: null
   # Optional streaming openWakeWord ONNX model (80ms frames, ~0.3% idle CPU, zero 0.75s silence wait).

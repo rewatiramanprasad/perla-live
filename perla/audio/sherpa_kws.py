@@ -12,6 +12,7 @@ returns `False` so Perla gracefully falls back to `openWakeWord` or Silero VAD +
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import logging
 import os
 import re
@@ -268,26 +269,28 @@ def _tokenize_phrase_for_model(phrase: str, model_dir: Path) -> Optional[list[st
         return None
     cased = clean_words.upper() if prefer_upper else clean_words.lower()
 
-    # Tier 1: sherpa_onnx.text2token
+    # Tier 1: sherpa_onnx.text2token (skip when pypinyin is absent so sherpa-onnx never
+    # prints "Please run pip install pypinyin before you continue" noise to stdout/stderr)
     if bpe_model.is_file():
-        try:
-            import sherpa_onnx  # type: ignore[import-not-found]
+        if importlib.util.find_spec("pypinyin") is not None:
+            try:
+                import sherpa_onnx  # type: ignore[import-not-found]
 
-            text2token_fn = getattr(sherpa_onnx, "text2token", None)
-            if callable(text2token_fn):
-                encoded = text2token_fn(
-                    texts=[cased],
-                    tokens=str(tokens_path),
-                    tokens_type="bpe",
-                    bpe_model=str(bpe_model),
-                )
-                if encoded and isinstance(encoded, (list, tuple)):
-                    first = encoded[0]
-                    pieces = first.split() if isinstance(first, str) else [str(t) for t in first]
-                    if pieces and all(p in vocab for p in pieces):
-                        return pieces
-        except Exception:
-            logger.debug("sherpa_onnx.text2token unavailable or failed; trying sentencepiece", exc_info=True)
+                text2token_fn = getattr(sherpa_onnx, "text2token", None)
+                if callable(text2token_fn):
+                    encoded = text2token_fn(
+                        texts=[cased],
+                        tokens=str(tokens_path),
+                        tokens_type="bpe",
+                        bpe_model=str(bpe_model),
+                    )
+                    if encoded and isinstance(encoded, (list, tuple)):
+                        first = encoded[0]
+                        pieces = first.split() if isinstance(first, str) else [str(t) for t in first]
+                        if pieces and all(p in vocab for p in pieces):
+                            return pieces
+            except Exception:
+                logger.debug("sherpa_onnx.text2token unavailable or failed; trying sentencepiece", exc_info=True)
 
         # Tier 2: sentencepiece.SentencePieceProcessor
         try:

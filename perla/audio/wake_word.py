@@ -18,6 +18,9 @@ from perla.utils.model_provisioner import discover_kws_model_dir
 
 logger = logging.getLogger(__name__)
 
+# Calibrated sherpa-onnx Zipformer KWS threshold when caller passes openWakeWord's 0.50 default
+DEFAULT_SHERPA_KWS_THRESHOLD = 0.25
+
 
 def _to_int16_mono(chunk: np.ndarray) -> np.ndarray:
     """Convert int16 or float32 mono/multichannel audio to 1-D int16 PCM."""
@@ -156,11 +159,16 @@ class StreamingWakeWordDetector:
                     model_dir = str(p)
                 elif not p.is_absolute() and self.base_dir is not None and (self.base_dir / p).is_dir():
                     model_dir = str(self.base_dir / p)
+            sherpa_threshold = (
+                DEFAULT_SHERPA_KWS_THRESHOLD
+                if abs(self.threshold - 0.5) < 1e-6
+                else min(max(self.threshold, 0.05), 0.95)
+            )
             detector = SherpaKWSDetector(
                 model_dir=model_dir,
                 keywords_file=self.keywords_file,
                 base_dir=self.base_dir,
-                threshold=min(max(self.threshold, 0.05), 0.95),
+                threshold=sherpa_threshold,
                 cooldown_seconds=self.cooldown_seconds,
                 sample_rate=self.sample_rate,
             )
