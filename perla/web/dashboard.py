@@ -38,7 +38,11 @@ except ImportError:  # pragma: no cover - Windows fallback
     resource = None  # type: ignore[assignment]
 
 from perla.actions.routines import RoutineManager
-from perla.audio.voiceprint import DEFAULT_VOICEPRINT_PATH, VoiceprintRegistry
+from perla.audio.voiceprint import (
+    DEFAULT_VOICEPRINT_PATH,
+    VoiceprintRegistry,
+    resolve_voiceprints_dir,
+)
 from perla.brain.providers import DEFAULT_SECRETS_PATH, load_secrets_env
 from perla.bridge import (
     clear_telegram_chat_history,
@@ -717,7 +721,7 @@ class DashboardServer:
     def _voiceprint_registry(self) -> VoiceprintRegistry:
         legacy = Path(self.paths.voiceprint_path)
         return VoiceprintRegistry(
-            legacy.parent / "voiceprints",
+            resolve_voiceprints_dir(self.config.wake.voiceprints_dir, legacy),
             legacy_path=legacy,
             legacy_name=self.config.wake.voiceprint_owner_name,
             enabled=self.config.wake.voiceprint_enabled,

@@ -5,13 +5,35 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 from collections import deque
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_CLAUDE_PROJECTS_DIR = Path.home() / ".claude" / "projects"
+
+_SYSTEM_WRAPPER_RE = re.compile(
+    r"<(?:system-reminder|command-message|command-name|command-args|local-command-stdout)[^>]*>.*?"
+    r"</(?:system-reminder|command-message|command-name|command-args|local-command-stdout)>",
+    re.DOTALL | re.IGNORECASE,
+)
+
+
+def snapshot_claude_session_files(projects_dir: Optional[str | Path] = None) -> frozenset[Path]:
+    """Capture existing Claude JSONL files (e.g. before PTY launch) to avoid startup races."""
+    root = (
+        Path(projects_dir).expanduser()
+        if projects_dir is not None
+        else DEFAULT_CLAUDE_PROJECTS_DIR
+    )
+    if not root.is_dir():
+        return frozenset()
+    try:
+        return frozenset(fp for fp in root.rglob("*.jsonl") if fp.is_file())
+    except OSError:
+        return frozenset()
 
 
 def extract_claude_assistant_text(entry: dict[str, Any]) -> tuple[str, str]:
@@ -85,20 +107,36 @@ def extract_claude_user_prompt(entry: dict[str, Any]) -> str:
     """Return the raw human prompt text of a Claude Code `user` record (`""` for tool results/meta/sidechains)."""
     if not isinstance(entry, dict) or str(entry.get("type") or "").lower() != "user":
         return ""
-    if entry.get("isSidechain") is True or entry.get("isMeta") is True:
+    if (
+        entry.get("isSidechain") is True
+        or entry.get("isMeta") is True
+        or entry.get("toolUseResult") is not None
+    ):
         return ""
     message = entry.get("message")
     content = message.get("content") if isinstance(message, dict) else entry.get("content")
+    raw_text = ""
     if isinstance(content, str):
-        return content.strip()
-    if isinstance(content, list):
+        raw_text = content.strip()
+    elif isinstance(content, list):
+        # Tool-result turns can carry an accompanying `<system-reminder>` text block; ignore them
+        has_tool_result = any(
+            isinstance(block, dict) and str(block.get("type") or "").lower() == "tool_result"
+            for block in content
+        )
         texts = [
             str(block.get("text") or "").strip()
             for block in content
             if isinstance(block, dict) and str(block.get("type") or "").lower() == "text"
         ]
-        return "\n".join(t for t in texts if t).strip()
-    return ""
+        cleaned_texts = [_SYSTEM_WRAPPER_RE.sub("", t).strip() for t in texts]
+        non_empty = [t for t in cleaned_texts if t]
+        if has_tool_result and not non_empty:
+            return ""
+        raw_text = "\n".join(non_empty).strip()
+    if not raw_text:
+        return ""
+    return _SYSTEM_WRAPPER_RE.sub("", raw_text).strip()
 
 
 def is_claude_turn_end(entry: dict[str, Any]) -> bool:
@@ -127,6 +165,7 @@ class ClaudeTranscriptWatcher:
         max_seen_ids: int = 1000,
         session_id: Optional[str] = None,
         new_sessions_only: bool = False,
+        preexisting_files: Optional[Iterable[Path]] = None,
     ) -> None:
         self.projects_dir = (
             Path(projects_dir).expanduser()
@@ -142,8 +181,19 @@ class ClaudeTranscriptWatcher:
         self.session_id = (session_id or "").strip() or None
         self.new_sessions_only = bool(new_sessions_only)
         self._locked_file: Optional[Path] = None
-        self.seed_existing()
-        self._preexisting: frozenset[Path] = frozenset(self._offsets)
+        if preexisting_files is not None:
+            self._preexisting: frozenset[Path] = frozenset(preexisting_files)
+            # Only seek pre-existing sessions to EOF; brand-new sessions created after
+            # PTY spawn (while STT/TTS was still loading) are tailed from byte 0.
+            for fp in self._preexisting:
+                if fp.is_file():
+                    try:
+                        self._offsets[fp] = fp.stat().st_size
+                    except OSError:
+                        pass
+        else:
+            self.seed_existing()
+            self._preexisting = frozenset(self._offsets)
 
     def seed_existing(self) -> None:
         """Record EOF offsets for all existing JSONL files so old conversation history is skipped."""
@@ -202,12 +252,19 @@ class ClaudeTranscriptWatcher:
 
         results: list[tuple[Path, dict[str, Any], str]] = []
         try:
-            candidates = list(self.projects_dir.rglob("*.jsonl"))
+            raw_candidates = [fp for fp in self.projects_dir.rglob("*.jsonl") if fp.is_file()]
         except OSError:
             return []
 
-        candidates = [fp for fp in candidates if self._accepts(fp)]
-        candidates_set = {fp for fp in candidates if fp.is_file()}
+        def _mtime_desc(fp: Path) -> tuple[int, str]:
+            try:
+                return (-fp.stat().st_mtime_ns, str(fp))
+            except OSError:
+                return (0, str(fp))
+
+        raw_candidates.sort(key=_mtime_desc)
+        candidates = [fp for fp in raw_candidates if self._accepts(fp)]
+        candidates_set = set(candidates)
         # Prune deleted session files so _offsets never grows unboundedly over long uptime
         for stale in [p for p in self._offsets if p not in candidates_set]:
             self._offsets.pop(stale, None)

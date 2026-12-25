@@ -198,6 +198,19 @@ class WakeConfig:
     voiceprint_auto_learn: bool = False
     voiceprint_learn_min_score: float = 0.45
 
+    def __post_init__(self) -> None:
+        raw = str(self.voiceprint_owner_name or "").strip().lower().replace(" ", "_")
+        if (
+            not raw
+            or not all((c.isascii() and c.isalnum()) or c in "_-" for c in raw)
+            or not (raw[0].isascii() and raw[0].isalnum())
+        ):
+            raw = "owner"
+        self.voiceprint_owner_name = raw[:32]
+        self.voiceprint_learn_min_score = (
+            0.45 if self.voiceprint_learn_min_score is None else float(self.voiceprint_learn_min_score)
+        )
+
 
 @dataclass
 class STTConfig:
@@ -376,6 +389,22 @@ class FocusGuardianConfig:
     nudge_after_seconds: int = 60
     nudge_cooldown_seconds: int = 300
     stats_path: str = "~/.perla/focus_stats.json"
+
+    def __post_init__(self) -> None:
+        if isinstance(self.distracting_sites, str):
+            self.distracting_sites = [s.strip() for s in self.distracting_sites.split(",") if s.strip()]
+        elif not isinstance(self.distracting_sites, list):
+            self.distracting_sites = []
+        self.nudge_after_seconds = (
+            60 if self.nudge_after_seconds is None else max(0, int(self.nudge_after_seconds))
+        )
+        self.nudge_cooldown_seconds = (
+            300
+            if self.nudge_cooldown_seconds is None
+            else max(0, int(self.nudge_cooldown_seconds))
+        )
+        if not self.stats_path:
+            self.stats_path = "~/.perla/focus_stats.json"
 
 
 @dataclass

@@ -86,10 +86,10 @@ from perla.gateway.claude_watcher import (
     ClaudeTranscriptWatcher,
     extract_claude_user_prompt,
     is_claude_turn_end,
+    snapshot_claude_session_files,
 )
 from perla.gateway.multi_cli import MultiCLIGateway
 from perla.gateway.session_watcher import MultiSessionManager
-from perla.proactive.focus_guardian import FocusGuardian
 from perla.meetings import MeetingCopilot
 from perla.memory import ClipboardMemoryManager, PersonalMemoryManager
 from perla.mentor import (
@@ -102,6 +102,7 @@ from perla.mentor import (
 )
 from perla.plugins import PluginManager
 from perla.proactive import SPEAK as PROACTIVE_SPEAK
+from perla.proactive import SUPPRESS as PROACTIVE_SUPPRESS
 from perla.proactive import (
     LocalEventTriggerBus,
     PersonalAutomationManager,
@@ -109,10 +110,12 @@ from perla.proactive import (
     ProactiveScheduler,
     TriggerAlert,
     build_shell_alert_card,
+    evaluate_proactive_gate,
     fetch_important_gmail_summary,
     is_dnd_active,
     register_terminal_callbacks,
 )
+from perla.proactive.focus_guardian import FocusGuardian
 from perla.rag import (
     SecondBrainIndex,
     SecondBrainWatcher,
@@ -243,6 +246,12 @@ def _claude_resume_session_id(config: PerlaConfig) -> Optional[str]:
         if isinstance(arg, str) and arg.startswith("--resume="):
             return arg.split("=", 1)[1].strip() or None
     return None
+
+
+def _claude_uses_continue(config: PerlaConfig) -> bool:
+    """Return True if the claude backend is configured with `--continue` / `-c`."""
+    extra = list((config.gateway.backends.get("claude") or {}).get("extra_args") or [])
+    return any(arg in ("--continue", "-c") for arg in extra)
 
 
 def _build_interactive_cmd(config: PerlaConfig, backend: str) -> list[str]:
@@ -1946,9 +1955,18 @@ class PerlaLivePTY:
 
         with self._config_lock:
             self.config = new_cfg
+        if getattr(self, "dashboard", None) is not None:
+            self.dashboard.config = new_cfg
         self.commands.default_city = new_cfg.weather.default_city
         self.github_watchdog.enabled = bool(new_cfg.github_watchdog.enabled)
         self.github_watchdog._configured_repos = list(new_cfg.github_watchdog.repos)
+        if hasattr(self, "focus_guardian") and self.focus_guardian is not None:
+            self.focus_guardian.update_config(
+                enabled=new_cfg.focus_guardian.enabled,
+                distracting_sites=new_cfg.focus_guardian.distracting_sites,
+                nudge_after_seconds=new_cfg.focus_guardian.nudge_after_seconds,
+                nudge_cooldown_seconds=new_cfg.focus_guardian.nudge_cooldown_seconds,
+            )
         if hasattr(self, "dictation") and self.dictation is not None:
             self.dictation.enabled = bool(new_cfg.dictation.enabled)
             self.dictation.formatter.use_llm_cleanup = bool(new_cfg.dictation.use_llm_cleanup)
@@ -3604,7 +3622,7 @@ class PerlaLivePTY:
                 return (False, "agy session timeout/unavailable")
 
             if not self._muted_event.is_set():
-                self._hud("idle", "Perla · Ready", "Telegram replied via agy")
+                self._hud("idle", "Perla · Ready", f"Telegram replied via {self.backend}")
             return (True, reply)
         finally:
             self._remote_agy_lock.release()
@@ -4472,7 +4490,13 @@ class PerlaLivePTY:
         if self.backend == "claude":
             # Only follow Perla's own Claude session, never other open Claude Code sessions
             pinned_id = _claude_resume_session_id(self.config)
-            watcher = ClaudeTranscriptWatcher(session_id=pinned_id, new_sessions_only=pinned_id is None)
+            use_continue = pinned_id is None and _claude_uses_continue(self.config)
+            preexisting = getattr(self, "_claude_preexisting_files", None)
+            watcher = ClaudeTranscriptWatcher(
+                session_id=pinned_id,
+                new_sessions_only=(pinned_id is None and not use_continue),
+                preexisting_files=preexisting,
+            )
             # Per session file: whether the latest user turn is a remote [Telegram] turn,
             # and the newest assistant text seen in that remote turn.
             turn_is_remote: dict[Path, bool] = {}
@@ -4629,15 +4653,27 @@ class PerlaLivePTY:
             title = f"{tab_title} {tab_url}".strip()
         except Exception as exc:
             logger.debug("Focus Guardian tab lookup skipped: %s", exc)
-        nudge = self.focus_guardian.tick(active_app, title)
-        if not nudge:
-            return
-        log_event("focus_guardian_nudge", app=active_app)
-        self._hud("action", "Perla · Focus Guardian", nudge)
         ctx = self._get_proactive_gate_context()
-        if ctx.get("is_muted") or ctx.get("dnd_active") or ctx.get("mic_busy"):
+        delivery = evaluate_proactive_gate(
+            is_muted=bool(ctx.get("is_muted", False)),
+            mode=str(ctx.get("mode", "normal")),
+            dnd_active=bool(ctx.get("dnd_active", False)),
+            active_app=str(ctx.get("active_app", active_app)),
+            active_title=str(ctx.get("active_title", title)),
+            mic_busy=bool(ctx.get("mic_busy", False)),
+        )
+        nudge = self.focus_guardian.tick(
+            active_app,
+            title,
+            allow_nudge=(delivery != PROACTIVE_SUPPRESS),
+        )
+        if not nudge or delivery == PROACTIVE_SUPPRESS:
             return
-        self._enqueue_speech(nudge, record_latency=False)
+        log_event("focus_guardian_nudge", app=active_app, delivery=delivery)
+        self._hud("action", "Perla · Focus Guardian", nudge)
+        if delivery != PROACTIVE_SPEAK:
+            return
+        self._enqueue_speech(nudge, record_latency=False, follow_up=False)
 
     def _check_meeting_suggestion(self) -> None:
         """30s background tick: show a subtle HUD pill when a meeting app is open (NEVER auto-records)."""
@@ -6712,6 +6748,8 @@ class PerlaLivePTY:
 
         rows, cols = _get_tty_winsize()
         self._started_epoch = time.time()
+        if self.backend == "claude":
+            self._claude_preexisting_files = snapshot_claude_session_files()
         try:
             proc = winpty.PtyProcess.spawn(cmd, dimensions=(rows, cols))
         except TypeError:
@@ -6821,6 +6859,8 @@ class PerlaLivePTY:
         # Fork BEFORE initializing CoreAudio, Metal/MLX, ONNX, or threads!
         # This prevents macOS AUHAL err='-50' and multiprocessing leaked-semaphore warnings.
         self._started_epoch = time.time()
+        if self.backend == "claude":
+            self._claude_preexisting_files = snapshot_claude_session_files()
         pid, master_fd = pty.fork()
         if pid == 0:
             os.execvp(cmd[0], cmd)

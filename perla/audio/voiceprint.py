@@ -13,6 +13,7 @@ import math
 import os
 import re
 import shutil
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -262,6 +263,48 @@ def _chmod_dir_private(path: Path) -> None:
             pass
 
 
+def _atomic_save_npy(path: Path, arr: np.ndarray) -> None:
+    """Atomically write a NumPy array to `path` with private 0600 permissions."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.stem}.tmp.{os.getpid()}.{threading.get_ident()}.npy")
+    try:
+        if os.name == "posix":
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                np.save(f, arr)
+        else:
+            with open(tmp, "wb") as f:
+                np.save(f, arr)
+        tmp.replace(path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    """Atomically write JSON metadata to `path` with private 0600 permissions."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.stem}.tmp.{os.getpid()}.{threading.get_ident()}.json")
+    try:
+        data = json.dumps(payload, indent=2).encode("utf-8")
+        if os.name == "posix":
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+        else:
+            tmp.write_bytes(data)
+        tmp.replace(path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def _chmod_private(path: Path) -> None:
     if os.name == "posix":
         try:
@@ -443,13 +486,6 @@ class OwnerVoiceprintVerifier:
             raise ValueError("Computed voiceprint centroid had zero norm.")
         centroid = centroid / norm
 
-        self.voiceprint_path.parent.mkdir(parents=True, exist_ok=True)
-        np.save(self.voiceprint_path, centroid)
-        _chmod_private(self.voiceprint_path)
-        # A fresh enrollment becomes the new auto-learn anchor
-        np.save(self.anchor_path, centroid)
-        _chmod_private(self.anchor_path)
-
         meta: dict[str, Any] = {
             "engine": used_engine,
             "dim": int(centroid.shape[0]),
@@ -458,8 +494,11 @@ class OwnerVoiceprintVerifier:
             "threshold": float(self.threshold),
             "enrolled_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
-        self.meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
-        _chmod_private(self.meta_path)
+        # Write anchor and metadata atomically BEFORE publishing voiceprint_path so concurrent
+        # readers (`VoiceprintRegistry._refresh`) never see a half-written centroid or stale meta.
+        _atomic_save_npy(self.anchor_path, centroid)
+        _atomic_write_json(self.meta_path, meta)
+        _atomic_save_npy(self.voiceprint_path, centroid)
 
         self._centroid = centroid
         self._meta = meta
@@ -533,8 +572,7 @@ class OwnerVoiceprintVerifier:
                 if loaded.shape == self._centroid.shape:
                     anchor = loaded / max(float(np.linalg.norm(loaded)), 1e-8)
             else:
-                np.save(self.anchor_path, self._centroid)
-                _chmod_private(self.anchor_path)
+                _atomic_save_npy(self.anchor_path, self._centroid)
         except Exception as exc:
             logger.debug("Voiceprint anchor load failed: %s", exc)
 
@@ -548,13 +586,11 @@ class OwnerVoiceprintVerifier:
             return False
 
         try:
-            np.save(self.voiceprint_path, updated)
-            _chmod_private(self.voiceprint_path)
+            _atomic_save_npy(self.voiceprint_path, updated)
             meta = dict(self._meta)
             meta["adapted_count"] = int(meta.get("adapted_count", 0)) + 1
             meta["adapted_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-            self.meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
-            _chmod_private(self.meta_path)
+            _atomic_write_json(self.meta_path, meta)
         except OSError as exc:
             logger.warning("Voiceprint auto-learn save failed: %s", exc)
             return False
@@ -754,8 +790,9 @@ class VoiceprintRegistry:
             vp = self._profiles.get(target) or self._make_verifier(self._profile_path(target))
             if vp.clear_voiceprint():
                 removed.append(target)
-        if name is None and self.legacy_path is not None:
-            # Also drop the legacy file so it is not migrated back in on next start
+        if self.legacy_path is not None and (name is None or self.legacy_name in targets):
+            # Drop the legacy file when clearing all OR clearing the migrated legacy owner,
+            # so `_migrate_legacy()` cannot resurrect a deleted profile on next restart.
             OwnerVoiceprintVerifier(voiceprint_path=self.legacy_path).clear_voiceprint()
         self._listing = None  # force a rescan
         self._refresh()
@@ -770,31 +807,71 @@ class VoiceprintRegistry:
         if _to_float32_mono(audio).size < int(0.20 * sr):
             return VoiceprintResult(matched=False, score=0.0, reason="too_short", engine=engine)
 
-        # Prefer the engine most profiles were enrolled with (CAM++ vs DSP embeddings differ in dim)
-        engines = [str(vp._meta.get("engine") or "") for vp in self._profiles.values()]
-        preferred = max(set(engines), key=engines.count) if engines else None
-        preferred = preferred if preferred in ("dsp_mfcc", "sherpa_campplus") else None
-        vec, eng = self._extractor.extract_embedding(audio, sr=sr, preferred_engine=preferred)
-        if vec is None:
-            return VoiceprintResult(matched=False, score=0.0, reason="silent", engine=eng)
+        # Extract at most one embedding per distinct engine present among enrolled profiles
+        # (with DSP fallback for metadata-less or mixed-engine profiles so nobody gets locked out).
+        needed_engines: list[Optional[str]] = []
+        for vp in self._profiles.values():
+            eng_hint = str(vp._meta.get("engine") or "").strip()
+            req: Optional[str] = (
+                eng_hint if eng_hint in ("dsp_mfcc", "sherpa_campplus") else None
+            )
+            if req not in needed_engines:
+                needed_engines.append(req)
+        if not needed_engines:
+            needed_engines = [None]
+
+        extracted_by_dim: dict[int, tuple[np.ndarray, str]] = {}
+        any_silent = False
+        last_eng = engine
+        for req in needed_engines:
+            vec, eng = self._extractor.extract_embedding(audio, sr=sr, preferred_engine=req)
+            last_eng = eng
+            if vec is None:
+                any_silent = True
+                continue
+            extracted_by_dim.setdefault(int(vec.shape[0]), (vec, eng))
+
+        # If any enrolled profile has a centroid dimension not yet extracted (e.g. legacy DSP
+        # profile without `.json` metadata after sherpa-onnx was installed), compute DSP fallback.
+        if any(
+            vp._centroid is not None and int(vp._centroid.shape[0]) not in extracted_by_dim
+            for vp in self._profiles.values()
+        ):
+            dsp_vec = extract_dsp_speaker_embedding(audio, sr=sr)
+            if dsp_vec is not None:
+                extracted_by_dim.setdefault(int(dsp_vec.shape[0]), (dsp_vec, "dsp_mfcc"))
+
+        if not extracted_by_dim:
+            return VoiceprintResult(
+                matched=False,
+                score=0.0,
+                reason="silent" if any_silent else "engine_mismatch",
+                engine=last_eng,
+            )
 
         best_name, best_score = "", -1.0
+        best_vec: Optional[np.ndarray] = None
+        best_eng = last_eng
         for name, vp in self._profiles.items():
             centroid = vp._centroid
-            if centroid is None or centroid.shape != vec.shape:
+            if centroid is None:
                 continue
+            pair = extracted_by_dim.get(int(centroid.shape[0]))
+            if pair is None:
+                continue
+            vec, eng = pair
             score = float(np.clip(np.dot(vec, centroid), -1.0, 1.0))
             if score > best_score:
-                best_name, best_score = name, score
-        if not best_name:
-            return VoiceprintResult(matched=False, score=0.0, reason="engine_mismatch", engine=eng)
+                best_name, best_score, best_vec, best_eng = name, score, vec, eng
+        if not best_name or best_vec is None:
+            return VoiceprintResult(matched=False, score=0.0, reason="engine_mismatch", engine=last_eng)
         matched = best_score >= self.threshold
         return VoiceprintResult(
             matched=matched,
             score=best_score,
             reason="owner_verified" if matched else "speaker_mismatch",
-            engine=eng,
-            embedding=vec,
+            engine=best_eng,
+            embedding=best_vec,
             speaker=best_name,
         )
 
@@ -806,10 +883,17 @@ class VoiceprintRegistry:
             return False
         ok = vp.adapt(embedding, **kwargs)
         if ok:
-            # Our own write changed the file mtime; keep the in-memory profile instead of reloading
-            self._listing = tuple(
-                (n, self._profile_path(n).stat().st_mtime_ns) for n, _m in (self._listing or ())
-            )
+            # Our own write changed the file mtime; keep the in-memory profile instead of reloading,
+            # unless another profile vanished concurrently (then force rescan & drop revoked profile).
+            updated_listing: list[tuple[str, int]] = []
+            concurrent_change = False
+            for n, _m in self._listing or ():
+                try:
+                    updated_listing.append((n, self._profile_path(n).stat().st_mtime_ns))
+                except OSError:
+                    self._profiles.pop(n, None)
+                    concurrent_change = True
+            self._listing = None if concurrent_change else tuple(updated_listing)
         return ok
 
     def status_summary(self) -> dict[str, Any]:

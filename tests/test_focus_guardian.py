@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import stat
 
 from perla.config import load_config
@@ -73,7 +74,8 @@ def test_score_report_and_private_stats_file(tmp_path):
     assert "75 percent" in report and "Youtube" in report and "1 baar" in report
 
     path = tmp_path / "focus.json"
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    if os.name == "posix":
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
     saved = json.loads(path.read_text())
     assert saved[DAY]["nudges"] == 1
     # Stats survive a restart

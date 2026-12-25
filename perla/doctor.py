@@ -19,7 +19,11 @@ from perla.actions.commands import has_accessibility_permission
 from perla.actions.routines import RoutineManager
 from perla.audio.capture import AudioCapture
 from perla.audio.vad import find_silero_vad_model
-from perla.audio.voiceprint import VoiceprintRegistry, normalize_speaker_name, resolve_voiceprints_dir
+from perla.audio.voiceprint import (
+    VoiceprintRegistry,
+    normalize_speaker_name,
+    resolve_voiceprints_dir,
+)
 from perla.brain.apple_fm import AppleFoundationModelsClient, format_apple_fm_hint
 from perla.bridge import resolve_telegram_credentials
 from perla.config import (
@@ -227,6 +231,7 @@ def _enroll_voice_cli(
     name: Optional[str] = None,
     num_samples: int = 6,
     sample_seconds: float = 5.0,
+    base_dir: Optional[Path] = None,
 ) -> tuple[bool, str]:
     """Record short mic samples and enroll one named person's local voiceprint."""
     import time
@@ -234,7 +239,7 @@ def _enroll_voice_cli(
     import numpy as np
 
     try:
-        speaker = normalize_speaker_name(name or cfg.wake.voiceprint_owner_name)
+        speaker = normalize_speaker_name(name or cfg.wake.voiceprint_owner_name or "owner")
     except ValueError as exc:
         return False, str(exc)
     vp = _voiceprint_registry(cfg)
@@ -257,7 +262,7 @@ def _enroll_voice_cli(
         # Enroll through the same capture path as live Perla (VoiceProcessingIO AEC alters the
         # voice timbre), otherwise the stored voiceprint never matches live audio.
         hardware_aec=cfg.audio.hardware_aec,
-        aec_binary=Path(__file__).resolve().parent.parent / "ui" / "perla-aec",
+        aec_binary=(base_dir or resolve_base_dir(resolve_default_config_path())) / "ui" / "perla-aec",
     )
     samples: list[np.ndarray] = []
     try:
@@ -1318,7 +1323,7 @@ def main() -> None:
         sys.exit(0 if ok else 1)
     if args.enroll_voice:
         cfg = load_config(str(cfg_path))
-        ok, msg = _enroll_voice_cli(cfg, name=args.name)
+        ok, msg = _enroll_voice_cli(cfg, name=args.name, base_dir=resolve_base_dir(cfg_path))
         print(msg)
         sys.exit(0 if ok else 1)
     if args.clear_voiceprint:

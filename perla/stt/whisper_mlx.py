@@ -324,6 +324,10 @@ def filter_segments(
     if not cleaned:
         return ""
 
+    # Punctuation-only output ("!", "...", "?") is a silence/noise phantom, never real speech
+    if not any(ch.isalnum() for ch in cleaned):
+        return ""
+
     if cleaned.lower().strip() in _SILENCE_PHANTOMS:
         return ""
 

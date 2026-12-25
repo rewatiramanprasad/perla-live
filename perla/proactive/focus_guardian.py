@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import threading
 import time
 from datetime import date
@@ -72,6 +73,27 @@ class FocusGuardian:
         self._last_nudge: Optional[float] = None
         self._stats: dict[str, dict[str, Any]] = self._load()
 
+    def update_config(
+        self,
+        *,
+        enabled: bool,
+        distracting_sites: Optional[list[str]] = None,
+        nudge_after_seconds: float = 60.0,
+        nudge_cooldown_seconds: float = 300.0,
+    ) -> None:
+        """Hot-update Focus Guardian settings without losing today's accumulated stats."""
+        sites = distracting_sites if distracting_sites else list(DEFAULT_DISTRACTIONS)
+        cleaned = tuple(s.strip().lower() for s in sites if isinstance(s, str) and s.strip())
+        with self._lock:
+            self.enabled = bool(enabled)
+            self.distracting_sites = cleaned
+            self.nudge_after_seconds = max(0.0, float(nudge_after_seconds))
+            self.nudge_cooldown_seconds = max(0.0, float(nudge_cooldown_seconds))
+            if not self.enabled:
+                self._last_tick = None
+                self._streak_site = ""
+                self._streak_seconds = 0.0
+
     # ---------- persistence ----------
     def _load(self) -> dict[str, dict[str, Any]]:
         try:
@@ -83,21 +105,36 @@ class FocusGuardian:
     def _save(self) -> None:
         keep = sorted(self._stats)[-_KEEP_DAYS:]
         self._stats = {k: self._stats[k] for k in keep}
+        tmp = self.stats_path.with_name(
+            f".{self.stats_path.stem}.tmp.{os.getpid()}.{threading.get_ident()}"
+        )
         try:
             self.stats_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.stats_path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(self._stats, indent=1), encoding="utf-8")
-            os.chmod(tmp, 0o600)
+            payload = json.dumps(self._stats, indent=1).encode("utf-8")
+            if os.name == "posix":
+                fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "wb") as f:
+                    f.write(payload)
+            else:
+                tmp.write_bytes(payload)
             tmp.replace(self.stats_path)
         except OSError as exc:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
             logger.debug("Focus stats save failed: %s", exc)
 
     def _day(self, day: str) -> dict[str, Any]:
-        entry = self._stats.setdefault(day, {})
+        entry = self._stats.get(day)
+        if not isinstance(entry, dict):
+            entry = {}
+            self._stats[day] = entry
         entry.setdefault("focused", 0.0)
         entry.setdefault("distracted", 0.0)
         entry.setdefault("nudges", 0)
-        entry.setdefault("sites", {})
+        if not isinstance(entry.get("sites"), dict):
+            entry["sites"] = {}
         return entry
 
     # ---------- core ----------
@@ -105,7 +142,7 @@ class FocusGuardian:
         """Return the matched distracting site keyword, or "" when the owner looks focused."""
         haystack = f"{active_app or ''} {active_title or ''}".lower()
         for site in self.distracting_sites:
-            if site in haystack:
+            if re.search(rf"(?<![a-z0-9]){re.escape(site)}(?![a-z0-9])", haystack):
                 return site
         return ""
 
@@ -116,6 +153,7 @@ class FocusGuardian:
         *,
         now: Optional[float] = None,
         today: Optional[str] = None,
+        allow_nudge: bool = True,
     ) -> Optional[str]:
         """Account time since the previous tick; return a nudge message when one is due."""
         if not self.enabled:
@@ -144,8 +182,13 @@ class FocusGuardian:
             self._streak_seconds = self._streak_seconds + elapsed if site == self._streak_site else elapsed
             self._streak_site = site
 
-            due = self._streak_seconds >= self.nudge_after_seconds and (
-                self._last_nudge is None or ts - self._last_nudge >= self.nudge_cooldown_seconds
+            due = (
+                bool(allow_nudge)
+                and self._streak_seconds >= self.nudge_after_seconds
+                and (
+                    self._last_nudge is None
+                    or ts - self._last_nudge >= self.nudge_cooldown_seconds
+                )
             )
             if due:
                 self._last_nudge = ts
