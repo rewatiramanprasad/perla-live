@@ -6,7 +6,9 @@ import re
 
 from perla.tts.text_cleaner import clean_for_speech
 
-_FIRST_CLAUSE_BREAK_RE = re.compile(r"([,:;—–.!?।]\s+|\n+)")
+_FIRST_CLAUSE_BREAK_RE = re.compile(
+    r"([,:;—–!?।]\s+|(?<!\bDr)(?<!\bMr)(?<!\bMs)(?<!\bMrs)(?<!\bProf)(?<!\d)\.\s+|\n+)"
+)
 _SENTENCE_BREAK_RE = re.compile(r"((?<!\bDr)(?<!\bMr)(?<!\bMs)(?<!\bMrs)(?<!\bProf)(?<!\d)[.!?।](?:\s+|$)|\n+)")
 _SECONDARY_BREAK_RE = re.compile(r"([,:;—–]\s+)")
 _CODE_CUE_SPOKEN = "Maine code terminal mein likh diya hai."
@@ -18,7 +20,7 @@ class ClauseSplitter:
 
     - Strips markdown symbols (`**`, `` ` ``, `#`, links, URLs) before speaking.
     - Summarizes fenced code blocks (` ``` ... ``` `) with a brief spoken cue instead of reading syntax.
-    - First clause flushes aggressively (`>= 30` chars at clause/sentence punctuation, or `>= 75` chars
+    - First clause flushes aggressively (`>= 20` chars at clause/sentence punctuation, or `>= 52` chars
       at a word boundary) for minimum time-to-first-audio (TTFA).
     - Subsequent clauses flush on natural sentence boundaries (`. ! ? । \\n`) or `<= 180` chars.
     """
@@ -26,8 +28,8 @@ class ClauseSplitter:
     def __init__(
         self,
         *,
-        first_min_chars: int = 30,
-        first_max_chars: int = 75,
+        first_min_chars: int = 20,
+        first_max_chars: int = 52,
         max_clause_chars: int = 180,
         code_block_cue: str = _CODE_CUE_SPOKEN,
     ) -> None:
@@ -130,7 +132,7 @@ class ClauseSplitter:
                     cleaned = self._clean_clause(candidate)
                     # Always flush on sentence end if reasonably complete, or on clause break >= first_min_chars
                     is_sentence_end = any(ch in match.group(0) for ch in (".", "!", "?", "।", "\n"))
-                    if len(cleaned) >= self.first_min_chars or (is_sentence_end and len(cleaned) >= 12):
+                    if len(cleaned) >= self.first_min_chars or (is_sentence_end and len(cleaned) >= 10):
                         self._emit_ready(out, candidate)
                         self._buffer = self._buffer[match.end() :].lstrip()
                         split_done = True

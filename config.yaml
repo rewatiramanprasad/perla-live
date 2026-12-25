@@ -85,10 +85,14 @@ stt:
 
 tts:
   # Engine options:
-  #   "edge"   - Free natural neural voice (0 MB local RAM, Gemini-Live quality, needs internet)
-  #   "qwen3"  - 100% offline expressive Apple Silicon MLX Qwen3-TTS (VoiceDesign / CustomVoice)
-  #   "kokoro" - 100% offline neural voice (~150 MB RAM)
-  #   "macos"  - Built-in macOS `say` (0 MB RAM, offline, instant)
+  #   "edge"       - Free natural neural voice (0 MB local RAM, zero-key default, needs internet)
+  #   "sarvam"     - Sarvam AI Bulbul native Roman-Hinglish & Indian languages (opt-in via SARVAM_API_KEY
+  #                  in ~/.perla/secrets.env; automatically & silently fails over to "edge" if unavailable)
+  #   "chatterbox" - 100% local Apple Silicon MLX Chatterbox Multilingual/Turbo with optional 10s voice clone
+  #   "qwen3"      - 100% offline expressive Apple Silicon MLX Qwen3-TTS (VoiceDesign / CustomVoice)
+  #   "kokoro"     - 100% offline neural voice (~150 MB RAM)
+  #   "sherpa"     - 100% offline cross-platform sherpa-onnx Piper VITS / Kokoro multi-lang neural voice
+  #   "macos"      - Built-in macOS `say` (0 MB RAM, offline, instant)
   engine: "edge"
   # Edge neural voice options:
   #   "en-IN-NeerjaNeural"           (Indian English / Hinglish female)
@@ -97,11 +101,25 @@ tts:
   #   "hi-IN-SwaraNeural"            (Hindi / Hinglish female)
   edge_voice: "en-IN-NeerjaExpressiveNeural"
   edge_rate: "+2%"
+  # Context-aware per-clause prosody (subtle pitch/rate lift for questions, calmer delivery for apologies/errors)
+  dynamic_prosody: true
+  # Sarvam AI Bulbul TTS options (set SARVAM_API_KEY in ~/.perla/secrets.env or Dashboard Secrets)
+  sarvam_model: "bulbul:v2"
+  sarvam_speaker: "anushka"
+  sarvam_language: "hi-IN"
+  # Chatterbox MLX options (100% local on Apple Silicon; lazy-loaded & auto-unloaded when idle)
+  chatterbox_model: "mlx-community/chatterbox-multilingual-4bit"
+  chatterbox_ref_audio: null
+  chatterbox_lang_code: "hi"
+  chatterbox_exaggeration: 0.5
+  chatterbox_idle_unload_seconds: 120.0
   # Qwen3-TTS MLX options (100% local & free on Apple Silicon)
   qwen3_model: "mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-4bit"
   qwen3_voice: null
   qwen3_instruct: "A warm, friendly young Indian woman speaking naturally and cheerfully in a clear, relaxed conversational tone."
   qwen3_lang: "auto"
+  # Auto-unload Qwen3-TTS MLX weights after N idle seconds (0 = keep warm in memory)
+  qwen3_idle_unload_seconds: 0.0
   # Kokoro offline voice options: "af_heart" (female), "bf_emma" (British female), "bm_george" (male)
   voice: "af_heart"
   speed: 1.05
@@ -109,6 +127,10 @@ tts:
   macos_voice: "Lekha"
   macos_rate: 200
   fallback_to_macos_say: true
+  # Optional explicit speaker name for sherpa-onnx Kokoro multi-lang (e.g. "hf_alpha", "hf_beta")
+  offline_tts_speaker: null
+  # Play subtle 0ms cached Roman-Hinglish backchannels on slow voice-initiated live PTY turns
+  pty_backchannels: true
 
 conversation:
   # "vad" = hands-free Gemini-Live style (auto-stops when you pause speaking)

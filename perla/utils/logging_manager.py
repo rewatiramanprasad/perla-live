@@ -57,7 +57,7 @@ SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     ),
     re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
     re.compile(
-        r"\b(?:api[_-]?key|password|passwd|secret[_-]?key|access[_-]?token|telegram[_-]?bot[_-]?token|google[_-]?calendar[_-]?ics[_-]?url)\s*[:=]\s*['\"]?[^\s'\",;}{]+['\"]?",
+        r"\b[A-Z0-9_]*(?:api[_-]?key|password|passwd|secret[_-]?key|access[_-]?token|telegram[_-]?bot[_-]?token|google[_-]?calendar[_-]?ics[_-]?url)\s*[:=]\s*['\"]?[^\s'\",;}{]+['\"]?",
         re.IGNORECASE,
     ),
 )
@@ -88,7 +88,7 @@ _REDACT_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\b(Bearer)\s+[A-Za-z0-9._~+/=-]{6,}", re.IGNORECASE), r"\1 [REDACTED]"),
     (
         re.compile(
-            r"\b(api[_-]?key|password|passwd|secret[_-]?key|access[_-]?token|telegram[_-]?bot[_-]?token|google[_-]?calendar[_-]?ics[_-]?url)\s*([:=])\s*['\"]?[^\s'\",;}{]+['\"]?",
+            r"\b([A-Z0-9_]*(?:api[_-]?key|password|passwd|secret[_-]?key|access[_-]?token|telegram[_-]?bot[_-]?token|google[_-]?calendar[_-]?ics[_-]?url))\s*([:=])\s*['\"]?[^\s'\",;}{]+['\"]?",
             re.IGNORECASE,
         ),
         r"\1\2[REDACTED]",

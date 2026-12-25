@@ -87,6 +87,7 @@ ALLOWED_SECRET_KEYS: tuple[str, ...] = (
     "GROQ_API_KEY",
     "GEMINI_API_KEY",
     "NVIDIA_API_KEY",
+    "SARVAM_API_KEY",
     "GOOGLE_CALENDAR_ICS_URL",
     "TELEGRAM_BOT_TOKEN",
     "TELEGRAM_ALLOWED_CHAT_ID",
@@ -1034,6 +1035,10 @@ class DashboardServer:
         eng_low = self.config.tts.engine.strip().lower()
         if eng_low == "edge":
             voice_label = self.config.tts.edge_voice
+        elif eng_low == "sarvam":
+            voice_label = f"{self.config.tts.sarvam_model}:{self.config.tts.sarvam_speaker}"
+        elif eng_low == "chatterbox":
+            voice_label = self.config.tts.chatterbox_model
         elif eng_low in ("sherpa", "sherpa-offline", "sherpa_offline"):
             layout = discover_offline_tts_layout(self.config.tts.offline_model_dir)
             if layout is not None:

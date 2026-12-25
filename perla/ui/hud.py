@@ -117,11 +117,15 @@ class PerlaHUD:
             return False
 
     def _invoke_action(self, action: str, value: Optional[str]) -> None:
+        if value is not None:
+            logger.info("HUD action received: %s (value=%s)", action, value)
+        else:
+            logger.info("HUD action received: %s", action)
         if action == "dictate_toggle" and self.on_dictate_toggle is not None:
             try:
                 self.on_dictate_toggle()
             except Exception as e:
-                logger.debug("HUD dictate_toggle callback error: %s", e)
+                logger.warning("HUD dictate_toggle callback error: %s", e, exc_info=True)
             return
         if self.on_action is None:
             return
@@ -138,7 +142,7 @@ class PerlaHUD:
             else:
                 self.on_action(action)
         except Exception as e:
-            logger.debug("HUD action handler error (%s): %s", action, e)
+            logger.warning("HUD action handler error (%s): %s", action, e, exc_info=True)
 
     def _read_actions(self) -> None:
         """Read JSON action/event payloads emitted by hover buttons, menu bar, or global hotkeys."""

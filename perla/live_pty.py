@@ -127,13 +127,24 @@ from perla.stt.apple_speech import AppleSpeechSTTEngine
 from perla.stt.endpointing import compute_adaptive_silence_timeout
 from perla.stt.smart_turn import SmartTurnDetector
 from perla.stt.whisper_mlx import WhisperMLXEngine
-from perla.tts.backchannels import BackchannelBank, BackchannelTimer
+from perla.tts.backchannels import (
+    BackchannelBank,
+    BackchannelTimer,
+    classify_backchannel_intent,
+)
+from perla.tts.chatterbox_tts import ChatterboxTTSEngine
 from perla.tts.edge_tts_engine import EdgeTTSEngine
 from perla.tts.kokoro_tts import KokoroTTSEngine
 from perla.tts.macos_fallback import MacOSFallbackTTS
 from perla.tts.qwen3_tts import Qwen3TTSEngine
+from perla.tts.sarvam_tts import SarvamFallbackError, SarvamTTSEngine
 from perla.tts.sherpa_tts import SherpaOfflineTTSEngine
-from perla.tts.text_cleaner import clean_for_speech, condense_for_speech, split_sentences
+from perla.tts.text_cleaner import (
+    classify_speech_prosody,
+    clean_for_speech,
+    condense_for_speech,
+    split_sentences,
+)
 from perla.ui.hud import PerlaHUD
 from perla.utils.context import (
     build_context_prompt,
@@ -295,6 +306,15 @@ def _tts_signature(config: PerlaConfig) -> tuple:
         t.engine.lower(),
         t.edge_voice,
         t.edge_rate,
+        t.dynamic_prosody,
+        t.sarvam_model,
+        t.sarvam_speaker,
+        t.sarvam_language,
+        t.chatterbox_model,
+        t.chatterbox_ref_audio,
+        t.chatterbox_lang_code,
+        t.chatterbox_exaggeration,
+        t.chatterbox_idle_unload_seconds,
         t.voice,
         t.speed,
         t.lang,
@@ -302,8 +322,27 @@ def _tts_signature(config: PerlaConfig) -> tuple:
         t.qwen3_voice,
         t.qwen3_instruct,
         t.qwen3_lang,
+        t.qwen3_idle_unload_seconds,
         t.offline_model_dir,
+        t.offline_tts_speaker,
+        t.pty_backchannels,
     )
+
+
+def _resolve_tts_voice_key(config: PerlaConfig) -> str:
+    """Return a stable cache key for `BackchannelBank` based on active TTS voice settings."""
+    eng = (config.tts.engine or "edge").strip().lower()
+    if eng == "edge":
+        return config.tts.edge_voice
+    if eng == "sarvam":
+        return f"sarvam:{config.tts.sarvam_model}:{config.tts.sarvam_speaker}"
+    if eng == "chatterbox":
+        return f"chatterbox:{config.tts.chatterbox_lang_code}:{config.tts.chatterbox_ref_audio or 'default'}"
+    if eng == "qwen3":
+        return f"qwen3:{config.tts.qwen3_voice or config.tts.qwen3_model}"
+    if eng in ("sherpa", "sherpa-offline", "sherpa_offline"):
+        return f"sherpa:{config.tts.offline_tts_speaker or 'default'}"
+    return config.tts.voice
 
 
 _ECHO_WORD_RE = re.compile(r"[a-zA-Z0-9']+")
@@ -1320,6 +1359,7 @@ class PerlaLivePTY:
         self._speech_gen: int = 0
         self._tts_fetching = threading.Event()
         self._barge_in_event = threading.Event()
+        self._manual_stop_event = threading.Event()
         self._muted_event = threading.Event()
         self._capture_needs_restart = threading.Event()
         self._ptt_event = threading.Event()
@@ -1353,6 +1393,8 @@ class PerlaLivePTY:
         self._last_stream_finalize_ms: Optional[float] = None
         self._active_backchannel: Optional[BackchannelTimer] = None
         self._active_bc_cancel: Optional[threading.Event] = None
+        self._last_user_intent: str = "thinking"
+        self._pending_inject_intent: Optional[str] = None
         self._backchannel_lock = threading.Lock()
         self._stdout_lock = threading.Lock()
         self._remote_agy_lock = threading.Lock()
@@ -1395,6 +1437,7 @@ class PerlaLivePTY:
             secrets_path=config.brain.secrets_file,
         )
         self.plugins = PluginManager()
+        self._edge_fallback_tts: Optional[EdgeTTSEngine] = None
         self._offline_tts: Optional[SherpaOfflineTTSEngine] = None
         self.rag_index = SecondBrainIndex(
             db_path=config.rag.db_path,
@@ -1420,11 +1463,7 @@ class PerlaLivePTY:
         self.log_maintainer: Optional[LogMaintainer] = (
             LogMaintainer.from_config(config.logging) if config.logging.enabled else None
         )
-        voice_key = (
-            config.tts.edge_voice
-            if config.tts.engine.lower() == "edge"
-            else config.tts.voice
-        )
+        voice_key = _resolve_tts_voice_key(config)
         self.backchannels = BackchannelBank(voice_key=voice_key)
         self.browser_gate = BrowserConfirmationGate(timeout_seconds=15.0)
         self.browser_guard = BrowserActionGuard(
@@ -1711,8 +1750,47 @@ class PerlaLivePTY:
 
     def _init_tts(self, config: Optional[PerlaConfig] = None):
         cfg = config or self.config
-        engine = cfg.tts.engine.lower()
+        engine = (cfg.tts.engine or "edge").strip().lower()
         if engine == "edge":
+            return EdgeTTSEngine(
+                voice=cfg.tts.edge_voice,
+                rate=cfg.tts.edge_rate,
+            )
+        if engine == "sarvam":
+            try:
+                sarvam = SarvamTTSEngine(
+                    model=cfg.tts.sarvam_model,
+                    speaker=cfg.tts.sarvam_speaker,
+                    target_language_code=cfg.tts.sarvam_language,
+                    secrets_path=cfg.brain.secrets_file,
+                )
+                if sarvam.load():
+                    return sarvam
+            except Exception as exc:
+                logger.info("Sarvam TTS unavailable (%s); falling back to EdgeTTSEngine", exc)
+            else:
+                logger.info(
+                    "Sarvam TTS unavailable (missing SARVAM_API_KEY); falling back to EdgeTTSEngine"
+                )
+            return EdgeTTSEngine(
+                voice=cfg.tts.edge_voice,
+                rate=cfg.tts.edge_rate,
+            )
+        if engine == "chatterbox":
+            try:
+                chatterbox = ChatterboxTTSEngine(
+                    model_id=cfg.tts.chatterbox_model,
+                    ref_audio=cfg.tts.chatterbox_ref_audio,
+                    lang_code=cfg.tts.chatterbox_lang_code,
+                    exaggeration=cfg.tts.chatterbox_exaggeration,
+                    idle_unload_seconds=cfg.tts.chatterbox_idle_unload_seconds,
+                )
+                if chatterbox.is_available():
+                    return chatterbox
+            except Exception as exc:
+                logger.info("Chatterbox TTS unavailable (%s); falling back to EdgeTTSEngine", exc)
+            else:
+                logger.info("Chatterbox MLX unavailable on this host; falling back to EdgeTTSEngine")
             return EdgeTTSEngine(
                 voice=cfg.tts.edge_voice,
                 rate=cfg.tts.edge_rate,
@@ -1723,6 +1801,7 @@ class PerlaLivePTY:
                 voice=cfg.tts.qwen3_voice,
                 instruct=cfg.tts.qwen3_instruct,
                 lang_code=cfg.tts.qwen3_lang,
+                idle_unload_seconds=cfg.tts.qwen3_idle_unload_seconds,
             )
         if engine == "kokoro":
             return KokoroTTSEngine(
@@ -1735,8 +1814,171 @@ class PerlaLivePTY:
             return SherpaOfflineTTSEngine(
                 model_dir=cfg.tts.offline_model_dir,
                 speed=cfg.tts.speed,
+                speaker=cfg.tts.offline_tts_speaker,
             )
         return None
+
+    def _get_edge_fallback_tts(self) -> Optional[Any]:
+        """Lazily initialize an `EdgeTTSEngine` failover for Sarvam/Chatterbox runtime errors."""
+        with self._tts_lock:
+            if isinstance(self.tts, EdgeTTSEngine):
+                return None
+            if self._edge_fallback_tts is None:
+                self._edge_fallback_tts = EdgeTTSEngine(
+                    voice=self.config.tts.edge_voice,
+                    rate=self.config.tts.edge_rate,
+                )
+            engine = self._edge_fallback_tts
+        if hasattr(engine, "load") and not getattr(engine, "is_loaded", False):
+            try:
+                engine.load()
+            except Exception as exc:
+                logger.warning("Lazy Edge fallback TTS load failed: %s", exc)
+                return None
+        return engine
+
+    def _warm_backchannels_async(self, cfg: Optional[PerlaConfig] = None) -> None:
+        """Warm backchannels asynchronously, using free Edge fallback when active TTS is Sarvam."""
+        active_cfg = cfg if cfg is not None else self.config
+        should_warm_bc = (
+            (self.is_standalone and active_cfg.brain.backchannels_enabled)
+            or (not self.is_standalone and active_cfg.tts.pty_backchannels)
+        )
+        if not should_warm_bc:
+            return
+        with self._tts_lock:
+            tts_engine = self.tts
+        if tts_engine is None:
+            return
+        if isinstance(tts_engine, ChatterboxTTSEngine) and not tts_engine.is_loaded:
+            return
+        warm_tts = (
+            self._get_edge_fallback_tts()
+            if isinstance(tts_engine, SarvamTTSEngine)
+            else tts_engine
+        )
+        if warm_tts is not None:
+            self.backchannels.warm_async(warm_tts)
+
+    def _speak_with_edge_fallback(
+        self,
+        cleaned: str,
+        *,
+        on_level: Optional[Callable[[float], None]] = None,
+        expected_gen: Optional[int] = None,
+        turn_stream: Any = None,
+        record_latency: bool = False,
+        tts_t0: Optional[float] = None,
+    ) -> bool:
+        """Silently fail over to lazy `EdgeTTSEngine` when Sarvam/Chatterbox fails mid-turn."""
+        def _aborted() -> bool:
+            return (
+                self._stop_event.is_set()
+                or self._barge_in_event.is_set()
+                or self._muted_event.is_set()
+                or (expected_gen is not None and self._speech_gen != expected_gen)
+            )
+
+        if _aborted():
+            return False
+        edge = self._get_edge_fallback_tts()
+        if edge is None:
+            return False
+
+        chunks = split_sentences(cleaned) or [cleaned]
+        first_audio_recorded = not record_latency
+        t0 = tts_t0 if tts_t0 is not None else time.monotonic()
+        edge_sr = int(getattr(edge, "sample_rate", 24000) or 24000)
+
+        try:
+            if hasattr(edge, "synthesize_stream") and hasattr(self.playback, "play_pcm_stream"):
+                produced_any = False
+                local_turn_stream = None
+                active_ts = turn_stream
+                if active_ts is None and self._can_use_persistent_turn_stream():
+                    local_turn_stream = self.playback.begin_turn_stream(
+                        sample_rate=edge_sr,
+                        cancel_event=self._barge_in_event,
+                    )
+                    active_ts = local_turn_stream
+                try:
+                    for chunk in chunks:
+                        if _aborted():
+                            return self._barge_in_event.is_set()
+                        c_rate, c_pitch = self._resolve_clause_prosody(chunk)
+                        if active_ts is None:
+                            self._disarm_barge_in(fetching=True)
+                        self._hud("speaking", "Perla · Speaking", chunk)
+
+                        def _iter_edge_chunks(
+                            sentence: str = chunk,
+                            r: Optional[str] = c_rate,
+                            p: Optional[str] = c_pitch,
+                        ):
+                            nonlocal produced_any, first_audio_recorded
+                            for samples, sr in _iter_tts_stream(
+                                edge,
+                                sentence,
+                                cancel_event=self._barge_in_event,
+                                rate=r,
+                                pitch=p,
+                            ):
+                                if _aborted():
+                                    return
+                                arr = np.asarray(samples)
+                                if arr.size > 0:
+                                    produced_any = True
+                                    if not first_audio_recorded:
+                                        first_audio_recorded = True
+                                        self._record_turn_latency(t0)
+                                yield samples, sr
+
+                        if active_ts is not None:
+                            ok = active_ts.feed_clause(
+                                _iter_edge_chunks(),
+                                on_level=on_level,
+                                cancel_event=self._barge_in_event,
+                                on_audio_start=self._arm_barge_in,
+                                clause_text=chunk,
+                            )
+                        else:
+                            ok = self.playback.play_pcm_stream(
+                                _iter_edge_chunks(),
+                                sample_rate=edge_sr,
+                                on_level=on_level,
+                                cancel_event=self._barge_in_event,
+                                on_audio_start=self._arm_barge_in,
+                            )
+                        if not ok or _aborted():
+                            return self._barge_in_event.is_set()
+                    return produced_any
+                finally:
+                    if local_turn_stream is not None:
+                        local_turn_stream.finish(aborted=_aborted(), on_level=on_level)
+
+            produced_any = False
+            for chunk in chunks:
+                if _aborted():
+                    return self._barge_in_event.is_set()
+                c_rate, c_pitch = self._resolve_clause_prosody(chunk)
+                self._disarm_barge_in(fetching=True)
+                res = _call_tts_synthesize(edge, chunk, rate=c_rate, pitch=c_pitch)
+                if res is None:
+                    return False
+                samples, sr = res
+                if np.asarray(samples).size == 0:
+                    continue
+                produced_any = True
+                if not first_audio_recorded:
+                    first_audio_recorded = True
+                    self._record_turn_latency(t0)
+                self._hud("speaking", "Perla · Speaking", chunk)
+                if not self._play_interruptible(samples, sr):
+                    return self._barge_in_event.is_set()
+            return produced_any
+        except Exception as exc:
+            logger.warning("Edge fallback TTS failed (%s), trying offline neural fallback", exc)
+            return False
 
     def _get_offline_fallback_tts(self) -> Optional[SherpaOfflineTTSEngine]:
         """Lazily load `SherpaOfflineTTSEngine` if an offline neural voice model is provisioned."""
@@ -1747,6 +1989,7 @@ class PerlaLivePTY:
                 self._offline_tts = SherpaOfflineTTSEngine(
                     model_dir=self.config.tts.offline_model_dir,
                     speed=self.config.tts.speed,
+                    speaker=self.config.tts.offline_tts_speaker,
                 )
             engine = self._offline_tts
         if not engine.is_loaded:
@@ -1838,7 +2081,7 @@ class PerlaLivePTY:
         # Rebuild TTS engine only if TTS settings actually changed
         if new_tts_sig != old_tts_sig:
             new_tts = self._init_tts(new_cfg)
-            if new_tts is not None:
+            if new_tts is not None and not isinstance(new_tts, ChatterboxTTSEngine):
                 try:
                     new_tts.load()
                 except Exception as e:
@@ -1849,6 +2092,8 @@ class PerlaLivePTY:
                 self.tts = new_tts
                 old_offline = self._offline_tts
                 self._offline_tts = None
+                old_edge_fb = self._edge_fallback_tts
+                self._edge_fallback_tts = None
             if old_tts is not None and old_tts is not new_tts and hasattr(old_tts, "close"):
                 try:
                     old_tts.close()
@@ -1859,11 +2104,12 @@ class PerlaLivePTY:
                     old_offline.close()
                 except Exception:
                     pass
-            voice_key = (
-                new_cfg.tts.edge_voice
-                if new_cfg.tts.engine.lower() == "edge"
-                else new_cfg.tts.voice
-            )
+            if old_edge_fb is not None and old_edge_fb is not old_tts and hasattr(old_edge_fb, "close"):
+                try:
+                    old_edge_fb.close()
+                except Exception:
+                    pass
+            voice_key = _resolve_tts_voice_key(new_cfg)
             self.backchannels.set_voice_key(voice_key)
 
         # Update STT engine/streaming/prompt/language/task dynamically
@@ -1955,6 +2201,8 @@ class PerlaLivePTY:
 
         with self._config_lock:
             self.config = new_cfg
+        if new_tts_sig != old_tts_sig:
+            self._warm_backchannels_async(new_cfg)
         if getattr(self, "dashboard", None) is not None:
             self.dashboard.config = new_cfg
         self.commands.default_city = new_cfg.weather.default_city
@@ -2228,10 +2476,13 @@ class PerlaLivePTY:
         return condense_for_speech(raw, mode=self.modes.name)
 
     def _cancel_backchannel(self) -> None:
-        with self._backchannel_lock:
-            bc = self._active_backchannel
+        lock = getattr(self, "_backchannel_lock", None)
+        if lock is None:
+            return
+        with lock:
+            bc = getattr(self, "_active_backchannel", None)
             self._active_backchannel = None
-            bc_cancel = self._active_bc_cancel
+            bc_cancel = getattr(self, "_active_bc_cancel", None)
             self._active_bc_cancel = None
         if bc_cancel is not None:
             bc_cancel.set()
@@ -2278,7 +2529,8 @@ class PerlaLivePTY:
 
     def _abort_inflight_and_sleep(self) -> None:
         """Cancel any active in-flight brain/PTY query, stop speech, and return cleanly to standby."""
-        had_inflight = self._has_inflight_query()
+        self._cancel_backchannel()
+        had_inflight = self._has_unanswered_inflight_query()
         self._consecutive_empty_follow_ups = 0
         self._reset_turn_timing()
         self._follow_up_event.clear()
@@ -2286,7 +2538,6 @@ class PerlaLivePTY:
         if had_inflight or self._stream_turn_active.is_set():
             self._speech_gen += 1
             self._brain_cancel_event.set()
-            self._cancel_backchannel()
             self._drain_speak_queue()
             self.playback.stop()
             MacOSFallbackTTS.stop()
@@ -2337,6 +2588,16 @@ class PerlaLivePTY:
                 not self._inflight_answered
                 and self._inflight_query
                 and (time.monotonic() - self._inflight_ts) <= supersede_window
+            )
+
+    def _has_unanswered_inflight_query(self) -> bool:
+        """Return True when an unanswered query is still active (including long-running >20s PTY turns)."""
+        max_age = max(float(_MAX_TURN_SENT_AGE_SECONDS), 600.0)
+        with self._inflight_lock:
+            return bool(
+                not self._inflight_answered
+                and self._inflight_query
+                and (time.monotonic() - self._inflight_ts) <= max_age
             )
 
     def _has_active_pty(self) -> bool:
@@ -2664,12 +2925,35 @@ class PerlaLivePTY:
         self._hud("dictating", "Perla · Dictating", "Bolna shuru karo... (⌥D finish)")
 
     def trigger_stop_now(self) -> None:
-        """Emergency stop (⌥⇧S): stop TTS immediately, drain queue, cancel pending action."""
+        """Emergency stop (⌥⇧S): stop TTS immediately, cancel inflight PTY/brain turn & backchannel, drain queue."""
+        had_inflight = self._has_unanswered_inflight_query()
+        with self._backchannel_lock:
+            had_backchannel = self._active_backchannel is not None
+        had_dictation = bool(
+            self._dictate_event.is_set()
+            or (hasattr(self, "dictation") and self.dictation is not None and self.dictation.is_active)
+        )
+        had_active = bool(
+            had_inflight
+            or self._stream_turn_active.is_set()
+            or self._is_speaking.is_set()
+            or self._tts_fetching.is_set()
+            or (getattr(self.playback, "is_playing", False) is True)
+            or not self._speak_queue.empty()
+            or had_backchannel
+            or had_dictation
+            or self._ptt_event.is_set()
+            or self._follow_up_event.is_set()
+            or self.commands.has_pending_confirmation
+            or self.browser_gate.has_pending
+        )
+
         self._disarm_barge_in()
         self._reset_turn_timing()
-        self._clear_inflight_query()
         self._consecutive_empty_follow_ups = 0
         self._speech_gen += 1
+        if had_active:
+            self._manual_stop_event.set()
         self._barge_in_event.set()
         self._brain_cancel_event.set()
         self._cancel_backchannel()
@@ -2682,12 +2966,26 @@ class PerlaLivePTY:
         self.playback.stop()
         MacOSFallbackTTS.stop()
         self._drain_speak_queue()
+
+        sent_pty_cancel = False
+        if had_inflight:
+            had_active_pty = (not self.is_standalone) and self._has_active_pty()
+            self._cancel_inflight_pty_generation()
+            if had_active_pty:
+                with self._inflight_lock:
+                    self._pty_cancel_grace_until = time.monotonic() + 0.6
+                sent_pty_cancel = True
+        self._clear_inflight_query(keep_cancel_grace=sent_pty_cancel)
+
         if self.commands.has_pending_confirmation:
             self.commands.handle("cancel")
         if self.browser_gate.has_pending:
             self.browser_gate.cancel_pending()
         if not self._muted_event.is_set():
-            self._hud("idle", "Perla · Ready", f'Say "{self.config.wake.phrase.title()}" · ⌥Space talk')
+            if had_active:
+                self._hud("action", "Perla · Stopped", "Cancelled active response")
+            else:
+                self._hud("action", "Perla · Ready", "Already idle")
 
     def set_edge_voice_live(self, voice_name: str) -> None:
         """Switch Edge TTS voice live from the menu bar (and persist in config.yaml)."""
@@ -2705,12 +3003,20 @@ class PerlaLivePTY:
         with self._tts_lock:
             old_tts = self.tts
             self.tts = new_tts
+            old_edge_fb = self._edge_fallback_tts
+            self._edge_fallback_tts = None
         if old_tts is not None and old_tts is not new_tts and hasattr(old_tts, "close"):
             try:
                 old_tts.close()
             except Exception:
                 pass
+        if old_edge_fb is not None and old_edge_fb is not old_tts and hasattr(old_edge_fb, "close"):
+            try:
+                old_edge_fb.close()
+            except Exception:
+                pass
         self.backchannels.set_voice_key(voice_name)
+        self._warm_backchannels_async()
         # Persist cleanly to config.yaml if present
         if self.config_path.is_file():
             try:
@@ -2737,6 +3043,7 @@ class PerlaLivePTY:
 
     def handle_hud_action(self, action: str, value: Optional[str] = None) -> None:
         """Handle actions emitted from hover buttons, menu bar, or global hotkeys."""
+        logger.info("HUD action received: %s", action)
         if action == "toggle_mute":
             self.toggle_mute()
         elif action == "push_to_talk":
@@ -2893,7 +3200,12 @@ class PerlaLivePTY:
         self._hud("processing", thinking_title, user_text)
         self.cues.play_send()
         self._turn_sent_ts = time.monotonic()
-        self._inject_prompt(prompt)
+        self._last_user_intent = classify_backchannel_intent(user_text)
+        self._pending_inject_intent = self._last_user_intent
+        try:
+            self._inject_prompt(prompt)
+        finally:
+            self._pending_inject_intent = None
 
     def _handle_document_request(self, user_text: str) -> None:
         """Read active local PDF/PPTX/XLSX/CSV/text document locally and dispatch bounded prompt."""
@@ -2923,7 +3235,12 @@ class PerlaLivePTY:
         self._hud("processing", f"Perla · Analyzing {doc.file_name}...", user_text)
         self.cues.play_send()
         self._turn_sent_ts = time.monotonic()
-        self._inject_prompt(prompt)
+        self._last_user_intent = classify_backchannel_intent(user_text)
+        self._pending_inject_intent = self._last_user_intent
+        try:
+            self._inject_prompt(prompt)
+        finally:
+            self._pending_inject_intent = None
 
     def _start_standalone_vision_turn(
         self,
@@ -2937,6 +3254,7 @@ class PerlaLivePTY:
         cancel_event = threading.Event()
         self._brain_cancel_event = cancel_event
         self._barge_in_event.clear()
+        self._manual_stop_event.clear()
         self._stream_turn_active.set()
 
         def _worker() -> None:
@@ -3043,7 +3361,12 @@ class PerlaLivePTY:
         self._hud("screen", "Perla · Inspecting Screen...", user_text or "Inspecting screen...")
         self.cues.play_send()
         self._turn_sent_ts = time.monotonic()
-        self._inject_prompt(prompt)
+        self._last_user_intent = classify_backchannel_intent(user_text)
+        self._pending_inject_intent = self._last_user_intent
+        try:
+            self._inject_prompt(prompt)
+        finally:
+            self._pending_inject_intent = None
 
     def _trigger_morning_briefing_async(self) -> None:
         """Run first-of-day Morning Briefing on a tracked daemon thread so voice turns stay 0ms non-blocking."""
@@ -3079,7 +3402,10 @@ class PerlaLivePTY:
 
     def _dispatch_user_query(self, text: str, stt_ms: Optional[float] = None) -> None:
         """Route user speech: instant local commands (~1ms) -> screen -> fast context -> live LLM PTY."""
+        self._barge_in_event.clear()
+        self._manual_stop_event.clear()
         self._learn_pending_voiceprint()
+        self._last_user_intent = classify_backchannel_intent(text)
         try:
             if self.proactive.is_running:
                 self.proactive.record_user_activity(trigger_briefing=False)
@@ -3242,13 +3568,17 @@ class PerlaLivePTY:
                 )
                 if mem_ctx:
                     outgoing = f"{mem_ctx} {outgoing}"
-            self._inject_prompt(
-                self.modes.format_prompt(
-                    outgoing,
-                    app_name=app_name,
-                    auto_persona=self.config.conversation.auto_persona,
+            self._pending_inject_intent = self._last_user_intent
+            try:
+                self._inject_prompt(
+                    self.modes.format_prompt(
+                        outgoing,
+                        app_name=app_name,
+                        auto_persona=self.config.conversation.auto_persona,
+                    )
                 )
-            )
+            finally:
+                self._pending_inject_intent = None
         finally:
             self.capture.drain_keep_tail(4)
 
@@ -3281,9 +3611,12 @@ class PerlaLivePTY:
         cancel_event = threading.Event()
         self._brain_cancel_event = cancel_event
         self._barge_in_event.clear()
+        self._manual_stop_event.clear()
         self._stream_turn_active.set()
 
         # Subtle 0ms cached Roman-Hinglish backchannel if LLM takes >750ms before first spoken clause
+        bc_intent = classify_backchannel_intent(clean)
+        self._last_user_intent = bc_intent
         bc_timer: Optional[BackchannelTimer] = None
         bc_cancel_event = threading.Event()
         first_clause_seen = False
@@ -3323,6 +3656,7 @@ class PerlaLivePTY:
                 play_fn=_play_bc,
                 delay_ms=self.config.brain.backchannel_delay_ms,
                 should_suppress=_should_suppress,
+                intent=bc_intent,
             )
             with self._backchannel_lock:
                 self._active_backchannel = bc_timer
@@ -3673,15 +4007,92 @@ class PerlaLivePTY:
             return False
         return True
 
-    def _inject_prompt(self, text: str) -> None:
+    def _arm_pty_backchannel(
+        self,
+        *,
+        intent: Optional[str] = None,
+        delay_ms: int = 1400,
+    ) -> Optional[BackchannelTimer]:
+        """Arm a 0ms cached intent-bucketed backchannel for slow voice-initiated live PTY turns."""
+        if (
+            self.is_standalone
+            or not getattr(self.config.tts, "pty_backchannels", True)
+            or self._muted_event.is_set()
+            or self._stop_event.is_set()
+            or self._remote_reply_active
+            or self.modes.name == "focus"
+        ):
+            return None
+
+        self._cancel_backchannel()
+        bc_cancel_event = threading.Event()
+        bc_intent = (intent or self._last_user_intent or "thinking").strip().lower()
+
+        def _should_suppress() -> bool:
+            return (
+                bc_cancel_event.is_set()
+                or self._muted_event.is_set()
+                or self._stop_event.is_set()
+                or self._barge_in_event.is_set()
+                or self._is_speaking.is_set()
+                or self._remote_reply_active
+                or self.modes.name == "focus"
+                or not self._speak_queue.empty()
+            )
+
+        def _play_bc(samples: np.ndarray, sr: int) -> None:
+            with self._backchannel_lock:
+                if bc_cancel_event.is_set() or _should_suppress():
+                    return
+                play_cancel = bc_cancel_event
+            if play_cancel.is_set() or _should_suppress():
+                return
+            self.playback.play_pcm(samples, sr, cancel_event=play_cancel)
+
+        bc_timer = BackchannelTimer(
+            bank=self.backchannels,
+            play_fn=_play_bc,
+            delay_ms=delay_ms,
+            should_suppress=_should_suppress,
+            intent=bc_intent,
+        )
+        with self._backchannel_lock:
+            self._active_backchannel = bc_timer
+            self._active_bc_cancel = bc_cancel_event
+        bc_timer.start()
+        return bc_timer
+
+    def _inject_prompt(
+        self,
+        text: str,
+        *,
+        is_remote: bool = False,
+        intent: Optional[str] = None,
+    ) -> None:
         """Type spoken text directly into the live `agy`/`claude` PTY or dispatch to StandaloneBrain."""
+        pending_intent = getattr(self, "_pending_inject_intent", None)
+        self._pending_inject_intent = None
         if self.is_standalone:
             self._start_standalone_turn(text)
             return
         clean = _sanitize_pty_prompt(text)
         if not clean:
             return
+        effective_remote = bool(
+            is_remote or self._remote_reply_active or clean.startswith("[Telegram]")
+        )
+        if intent is not None:
+            resolved_intent = intent
+        elif pending_intent is not None:
+            resolved_intent = pending_intent
+        else:
+            resolved_intent = classify_backchannel_intent(clean)
+        if not effective_remote:
+            self._barge_in_event.clear()
+            self._manual_stop_event.clear()
+            self._last_user_intent = resolved_intent
         if self._win_pty is not None:
+            wrote_ok = False
             with self._write_lock:
                 should_ground = self._should_ground_pty_turn_locked()
                 outbound = build_pty_first_turn_grounding(clean) if should_ground else clean
@@ -3692,12 +4103,16 @@ class PerlaLivePTY:
                     if should_ground:
                         self._pty_grounded_once = True
                         self._pty_grounded_backend = self.backend
+                    wrote_ok = True
                 except Exception as e:
                     logger.debug("Windows ConPTY inject failed: %s", e)
+            if wrote_ok and not effective_remote:
+                self._arm_pty_backchannel(intent=resolved_intent, delay_ms=1400)
             return
         fd = self._master_fd
         if fd is None:
             return
+        wrote_ok = False
         with self._write_lock:
             should_ground = self._should_ground_pty_turn_locked()
             outbound = build_pty_first_turn_grounding(clean) if should_ground else clean
@@ -3721,8 +4136,11 @@ class PerlaLivePTY:
                 if should_ground:
                     self._pty_grounded_once = True
                     self._pty_grounded_backend = self.backend
+                wrote_ok = True
             except OSError as e:
                 logger.debug("PTY inject failed: %s", e)
+        if wrote_ok and not effective_remote:
+            self._arm_pty_backchannel(intent=resolved_intent, delay_ms=1400)
 
     def _play_interruptible(self, samples: np.ndarray, sr: int) -> bool:
         """Play audio asynchronously while streaming real syllable amplitude to the Pearl Orb."""
@@ -3753,6 +4171,38 @@ class PerlaLivePTY:
     def _current_tts_prosody(self) -> tuple[Optional[str], Optional[str]]:
         """Return active mode's `(rate, pitch)` overrides (None = engine/config default)."""
         return self.modes.tts_rate, self.modes.tts_pitch
+
+    def _resolve_clause_prosody(self, clause_text: str) -> tuple[Optional[str], Optional[str]]:
+        """Compute per-clause `(rate, pitch)` combining mode baseline cadence + context prosody."""
+        base_rate, base_pitch = self._current_tts_prosody()
+        if not getattr(self.config.tts, "dynamic_prosody", True):
+            return base_rate, base_pitch
+
+        cfg_rate = self.config.tts.edge_rate or "+2%"
+        eff_base_rate = base_rate if base_rate is not None else cfg_rate
+        eff_base_pitch = base_pitch if base_pitch is not None else "+0Hz"
+        dyn_rate, dyn_pitch = classify_speech_prosody(
+            clause_text,
+            base_rate=eff_base_rate,
+            base_pitch=eff_base_pitch,
+        )
+        neutral_rate, neutral_pitch = classify_speech_prosody(
+            "",
+            base_rate=eff_base_rate,
+            base_pitch=eff_base_pitch,
+        )
+        if dyn_rate == neutral_rate and dyn_pitch == neutral_pitch:
+            return base_rate, base_pitch
+        # Keep Brief mode (+6% baseline) crisp on routine status updates without stacking +4% upbeat acceleration
+        if self.modes.name == "brief":
+            try:
+                r_delta = int(dyn_rate[:-1]) - int(neutral_rate[:-1])
+                p_delta = int(dyn_pitch[:-2]) - int(neutral_pitch[:-2])
+                if r_delta >= 4 and p_delta >= 2:
+                    return base_rate, base_pitch
+            except ValueError:
+                pass
+        return dyn_rate, dyn_pitch
 
     def _warm_tts_connection(self) -> None:
         """Warm standby Edge-TTS WebSocket off the critical path while the LLM is thinking."""
@@ -3801,7 +4251,9 @@ class PerlaLivePTY:
         if not cleaned:
             return
 
+        self._cancel_backchannel()
         self._barge_in_event.clear()
+        self._manual_stop_event.clear()
         self._disarm_barge_in(fetching=True)
         self._speak_started_at = time.monotonic()
         self._last_spoken_text = cleaned
@@ -3814,7 +4266,11 @@ class PerlaLivePTY:
         with self._tts_lock:
             tts_engine = self.tts
         cfg = self.config
-        eff_rate, eff_pitch = self._current_tts_prosody()
+        eff_rate, eff_pitch = self._resolve_clause_prosody(cleaned)
+        fallback_text = cleaned
+        first_audio_recorded = False
+        tts_t0 = time.monotonic()
+        try_edge_fallback = False
 
         def _on_level(rms: float) -> None:
             self._current_tts_rms = rms
@@ -3831,16 +4287,19 @@ class PerlaLivePTY:
         try:
             if tts_engine is not None:
                 chunks = split_sentences(cleaned) or [cleaned]
+                completed_chunks = 0
+                tts_sr = int(getattr(tts_engine, "sample_rate", 24000) or 24000)
                 try:
+                    if isinstance(tts_engine, Qwen3TTSEngine) and not tts_engine.is_loaded:
+                        tts_engine.load()
                     tts_t0 = time.monotonic()
                     if hasattr(tts_engine, "synthesize_stream") and hasattr(
                         self.playback, "play_pcm_stream"
                     ):
-                        first_audio_recorded = False
                         use_turn_stream = self._can_use_persistent_turn_stream()
                         turn_stream = (
                             self.playback.begin_turn_stream(
-                                sample_rate=24000,
+                                sample_rate=tts_sr,
                                 cancel_event=self._barge_in_event,
                             )
                             if use_turn_stream
@@ -3860,27 +4319,37 @@ class PerlaLivePTY:
                                     if _turn_aborted():
                                         interrupted = self._barge_in_event.is_set()
                                         break
+                                    c_rate, c_pitch = self._resolve_clause_prosody(chunk)
                                     current_pre = prefetched
                                     prefetched = None
-                                    if use_lookahead and idx + 1 < len(chunks) and not _turn_aborted():
+                                    if (
+                                        use_lookahead
+                                        and idx + 1 < len(chunks)
+                                        and getattr(tts_engine, "is_loaded", True)
+                                        and not _turn_aborted()
+                                    ):
+                                        n_rate, n_pitch = self._resolve_clause_prosody(chunks[idx + 1])
                                         prefetched = _PrefetchedClauseStream(
                                             pool,
                                             tts_engine,
                                             chunks[idx + 1],
                                             parent_cancel=self._barge_in_event,
                                             should_abort=_turn_aborted,
-                                            rate=eff_rate,
-                                            pitch=eff_pitch,
+                                            rate=n_rate,
+                                            pitch=n_pitch,
                                         )
                                     if turn_stream is None:
                                         self._disarm_barge_in(fetching=True)
                                     self._hud("speaking", "Perla · Speaking", chunk)
+                                    chunk_produced_audio = False
 
                                     def _wrapped_prefetched(
                                         pre_stream: Optional[_PrefetchedClauseStream] = current_pre,
                                         sentence: str = chunk,
+                                        r: Optional[str] = c_rate,
+                                        p: Optional[str] = c_pitch,
                                     ):
-                                        nonlocal first_audio_recorded
+                                        nonlocal first_audio_recorded, chunk_produced_audio
                                         src = (
                                             pre_stream.iter_chunks()
                                             if pre_stream is not None
@@ -3888,8 +4357,8 @@ class PerlaLivePTY:
                                                 tts_engine,
                                                 sentence,
                                                 cancel_event=self._barge_in_event,
-                                                rate=eff_rate,
-                                                pitch=eff_pitch,
+                                                rate=r,
+                                                pitch=p,
                                             )
                                         )
                                         for samples, sr in src:
@@ -3898,9 +4367,11 @@ class PerlaLivePTY:
                                                     pre_stream.cancel()
                                                 return
                                             arr = np.asarray(samples)
-                                            if arr.size > 0 and record_latency and not first_audio_recorded:
-                                                first_audio_recorded = True
-                                                self._record_turn_latency(tts_t0)
+                                            if arr.size > 0:
+                                                chunk_produced_audio = True
+                                                if record_latency and not first_audio_recorded:
+                                                    first_audio_recorded = True
+                                                    self._record_turn_latency(tts_t0)
                                             yield samples, sr
 
                                     if turn_stream is not None:
@@ -3909,11 +4380,12 @@ class PerlaLivePTY:
                                             on_level=_on_level,
                                             cancel_event=self._barge_in_event,
                                             on_audio_start=self._arm_barge_in,
+                                            clause_text=chunk,
                                         )
                                     else:
                                         ok = self.playback.play_pcm_stream(
                                             _wrapped_prefetched(),
-                                            sample_rate=24000,
+                                            sample_rate=tts_sr,
                                             on_level=_on_level,
                                             cancel_event=self._barge_in_event,
                                             on_audio_start=self._arm_barge_in,
@@ -3921,12 +4393,20 @@ class PerlaLivePTY:
                                     if current_pre is not None:
                                         current_pre.cancel()
                                         current_pre = None
+                                    if (
+                                        isinstance(tts_engine, ChatterboxTTSEngine)
+                                        and ok
+                                        and not chunk_produced_audio
+                                        and not _turn_aborted()
+                                    ):
+                                        raise RuntimeError("Chatterbox TTS produced no audio")
                                     if not ok or _turn_aborted():
                                         interrupted = self._barge_in_event.is_set()
                                         if prefetched is not None:
                                             prefetched.cancel()
                                             prefetched = None
                                         break
+                                    completed_chunks = idx + 1
                             finally:
                                 if current_pre is not None:
                                     current_pre.cancel()
@@ -3941,83 +4421,144 @@ class PerlaLivePTY:
                                     )
                                     if not finished_ok and self._barge_in_event.is_set():
                                         interrupted = True
-                                pool.shutdown(wait=True, cancel_futures=True)
+                                pool.shutdown(
+                                    wait=not (interrupted or _turn_aborted()),
+                                    cancel_futures=True,
+                                )
                             return
 
                         for idx, chunk in enumerate(chunks):
                             if _turn_aborted():
                                 interrupted = self._barge_in_event.is_set()
                                 break
+                            c_rate, c_pitch = self._resolve_clause_prosody(chunk)
                             # Disarm barge-in BEFORE every sentence fetch so silent inter-sentence
                             # TTS fetches never trigger phantom tts_rms=0.0 barge-ins (BUG-P1-01).
                             self._disarm_barge_in(fetching=True)
                             self._hud("speaking", "Perla · Speaking", chunk)
+                            chunk_produced_audio = False
 
-                            def _wrapped_chunks(sentence: str = chunk):
-                                nonlocal first_audio_recorded
+                            def _wrapped_chunks(
+                                sentence: str = chunk,
+                                r: Optional[str] = c_rate,
+                                p: Optional[str] = c_pitch,
+                            ):
+                                nonlocal first_audio_recorded, chunk_produced_audio
                                 for samples, sr in _iter_tts_stream(
                                     tts_engine,
                                     sentence,
                                     cancel_event=self._barge_in_event,
-                                    rate=eff_rate,
-                                    pitch=eff_pitch,
+                                    rate=r,
+                                    pitch=p,
                                 ):
                                     arr = np.asarray(samples)
-                                    if arr.size > 0 and record_latency and not first_audio_recorded:
-                                        first_audio_recorded = True
-                                        self._record_turn_latency(tts_t0)
+                                    if arr.size > 0:
+                                        chunk_produced_audio = True
+                                        if record_latency and not first_audio_recorded:
+                                            first_audio_recorded = True
+                                            self._record_turn_latency(tts_t0)
                                     yield samples, sr
 
                             ok = self.playback.play_pcm_stream(
                                 _wrapped_chunks(),
-                                sample_rate=24000,
+                                sample_rate=tts_sr,
                                 on_level=_on_level,
                                 cancel_event=self._barge_in_event,
                                 on_audio_start=self._arm_barge_in,
                             )
+                            if (
+                                isinstance(tts_engine, ChatterboxTTSEngine)
+                                and ok
+                                and not chunk_produced_audio
+                                and not _turn_aborted()
+                            ):
+                                raise RuntimeError("Chatterbox TTS produced no audio")
                             if not ok or _turn_aborted():
                                 interrupted = self._barge_in_event.is_set()
                                 break
+                            completed_chunks = idx + 1
                         return
 
-                    with ThreadPoolExecutor(max_workers=1) as pool:
+                    pool = ThreadPoolExecutor(max_workers=1)
+                    try:
+                        r0, p0 = self._resolve_clause_prosody(chunks[0])
                         next_future = pool.submit(
                             _call_tts_synthesize,
                             tts_engine,
                             chunks[0],
-                            rate=eff_rate,
-                            pitch=eff_pitch,
+                            rate=r0,
+                            pitch=p0,
                         )
                         for idx in range(len(chunks)):
                             if _turn_aborted():
                                 interrupted = self._barge_in_event.is_set()
                                 break
                             self._disarm_barge_in(fetching=True)
-                            samples, sr = next_future.result()
+                            res = next_future.result()
+                            if res is None:
+                                raise RuntimeError("TTS returned empty audio")
+                            samples, sr = res
                             if idx == 0 and record_latency:
+                                first_audio_recorded = True
                                 self._record_turn_latency(tts_t0)
                             if _turn_aborted():
                                 interrupted = self._barge_in_event.is_set()
                                 break
                             if idx + 1 < len(chunks):
+                                nr, np_ = self._resolve_clause_prosody(chunks[idx + 1])
                                 next_future = pool.submit(
                                     _call_tts_synthesize,
                                     tts_engine,
                                     chunks[idx + 1],
-                                    rate=eff_rate,
-                                    pitch=eff_pitch,
+                                    rate=nr,
+                                    pitch=np_,
                                 )
                             # Live sentence-by-sentence caption card update
                             self._hud("speaking", "Perla · Speaking", chunks[idx])
                             if not self._play_interruptible(samples, sr):
                                 interrupted = self._barge_in_event.is_set()
                                 break
+                            completed_chunks = idx + 1
+                    finally:
+                        pool.shutdown(
+                            wait=not (interrupted or _turn_aborted()),
+                            cancel_futures=True,
+                        )
                     return
+                except SarvamFallbackError as e:
+                    fallback_text = " ".join(chunks[completed_chunks:]).strip() or cleaned
+                    eff_rate, eff_pitch = self._resolve_clause_prosody(fallback_text)
+                    try_edge_fallback = True
+                    logger.info("Sarvam TTS failover -> EdgeTTSEngine (%s)", e)
                 except Exception as e:
-                    logger.warning("TTS failed (%s), trying offline neural fallback", e)
+                    fallback_text = " ".join(chunks[completed_chunks:]).strip() or cleaned
+                    eff_rate, eff_pitch = self._resolve_clause_prosody(fallback_text)
+                    if isinstance(tts_engine, (SarvamTTSEngine, ChatterboxTTSEngine)):
+                        try_edge_fallback = True
+                        logger.warning(
+                            "%s failed (%s), failing over to EdgeTTSEngine",
+                            type(tts_engine).__name__,
+                            e,
+                        )
+                    else:
+                        logger.warning("TTS failed (%s), trying offline neural fallback", e)
+
+            if (
+                try_edge_fallback
+                and not _turn_aborted()
+                and self._speak_with_edge_fallback(
+                    fallback_text,
+                    on_level=_on_level,
+                    expected_gen=my_speech_gen,
+                    record_latency=record_latency and not first_audio_recorded,
+                    tts_t0=tts_t0,
+                )
+            ):
+                interrupted = interrupted or self._barge_in_event.is_set()
+                return
 
             if not _turn_aborted() and self._speak_with_offline_neural_fallback(
-                cleaned,
+                fallback_text,
                 rate=eff_rate,
                 pitch=eff_pitch,
                 on_level=_on_level,
@@ -4029,7 +4570,7 @@ class PerlaLivePTY:
             if sys.platform == "darwin" and cfg.tts.fallback_to_macos_say and not self._barge_in_event.is_set():
                 self._arm_barge_in()
                 MacOSFallbackTTS.speak(
-                    cleaned,
+                    fallback_text,
                     voice=cfg.tts.macos_voice,
                     rate=cfg.tts.macos_rate,
                     cancel_event=self._barge_in_event,
@@ -4048,11 +4589,21 @@ class PerlaLivePTY:
         allow_follow_up: bool = True,
     ) -> None:
         """Transition cleanly out of speaking state into follow-up listening or idle."""
-        interrupted = interrupted or self._barge_in_event.is_set()
+        manual_stop = self._manual_stop_event.is_set()
+        interrupted = interrupted or self._barge_in_event.is_set() or manual_stop
         self._disarm_barge_in()
         self._current_tts_rms = 0.0
         self.hud.send_level(0.0, min_interval=0.0)
         if self._muted_event.is_set():
+            self._manual_stop_event.clear()
+            self._barge_in_event.clear()
+            self._drain_speak_queue()
+            self._is_speaking.clear()
+            self._follow_up_event.clear()
+        elif manual_stop:
+            self._manual_stop_event.clear()
+            self._barge_in_event.clear()
+            self._barge_in_audio = None
             self._drain_speak_queue()
             self._is_speaking.clear()
             self._follow_up_event.clear()
@@ -4124,6 +4675,15 @@ class PerlaLivePTY:
             if not cleaned:
                 return True
 
+            usable_turn_stream = (
+                turn_stream
+                if (
+                    turn_stream is not None
+                    and not getattr(turn_stream, "is_aborted", lambda: False)()
+                )
+                else None
+            )
+
             with self._backchannel_lock:
                 if self._active_bc_cancel is not None:
                     self._active_bc_cancel.set()
@@ -4135,7 +4695,7 @@ class PerlaLivePTY:
                     self._is_speaking.set()
                 else:
                     # Disarm barge-in between streaming clauses when not using a gapless persistent turn stream
-                    if turn_stream is None:
+                    if usable_turn_stream is None:
                         self._disarm_barge_in(fetching=True)
                     self._last_spoken_text = f"{self._last_spoken_text} {cleaned}".strip()
 
@@ -4144,7 +4704,8 @@ class PerlaLivePTY:
             with self._tts_lock:
                 tts_engine = self.tts
             cfg = self.config
-            eff_rate, eff_pitch = self._current_tts_prosody()
+            eff_rate, eff_pitch = self._resolve_clause_prosody(cleaned)
+            try_edge_fallback = False
 
             def _on_level(rms: float) -> None:
                 self._current_tts_rms = rms
@@ -4162,8 +4723,14 @@ class PerlaLivePTY:
 
             if tts_engine is not None:
                 try:
+                    if isinstance(tts_engine, Qwen3TTSEngine) and not tts_engine.is_loaded:
+                        tts_engine.load()
+                    tts_sr = int(getattr(tts_engine, "sample_rate", 24000) or 24000)
                     if hasattr(tts_engine, "synthesize_stream"):
+                        produced_audio = False
+
                         def _wrapped_chunks():
+                            nonlocal produced_audio
                             src = (
                                 prefetched.iter_chunks()
                                 if prefetched is not None
@@ -4180,40 +4747,88 @@ class PerlaLivePTY:
                                     return
                                 arr = np.asarray(samples)
                                 if arr.size > 0:
+                                    produced_audio = True
                                     _record_first_audio_latency()
                                 yield samples, sr
 
-                        if turn_stream is not None:
-                            ok = turn_stream.feed_clause(
+                        if usable_turn_stream is not None and not getattr(
+                            usable_turn_stream, "is_aborted", lambda: False
+                        )():
+                            ok = usable_turn_stream.feed_clause(
                                 _wrapped_chunks(),
                                 on_level=_on_level,
                                 cancel_event=self._barge_in_event,
                                 on_audio_start=self._arm_barge_in,
+                                clause_text=cleaned,
                             )
                         else:
                             ok = self.playback.play_pcm_stream(
                                 _wrapped_chunks(),
-                                sample_rate=24000,
+                                sample_rate=tts_sr,
                                 on_level=_on_level,
                                 cancel_event=self._barge_in_event,
                                 on_audio_start=self._arm_barge_in,
                             )
+                        if (
+                            isinstance(tts_engine, ChatterboxTTSEngine)
+                            and ok
+                            and not produced_audio
+                            and not self._barge_in_event.is_set()
+                            and not _is_superseded()
+                        ):
+                            raise RuntimeError("Chatterbox TTS produced no audio")
                         return (
                             ok
                             and not self._barge_in_event.is_set()
                             and not self._stop_event.is_set()
                             and not _is_superseded()
                         )
-                    samples, sr = _call_tts_synthesize(
+                    res = _call_tts_synthesize(
                         tts_engine, cleaned, rate=eff_rate, pitch=eff_pitch
                     )
+                    if res is None:
+                        raise RuntimeError("TTS returned empty audio")
+                    samples, sr = res
                     if _is_superseded():
                         return False
                     _record_first_audio_latency()
                     return self._play_interruptible(samples, sr) and not _is_superseded()
+                except SarvamFallbackError as exc:
+                    try_edge_fallback = True
+                    logger.info("Sarvam streaming TTS failover -> EdgeTTSEngine (%s)", exc)
                 except Exception as exc:
-                    logger.warning("Streaming TTS failed (%s), trying offline neural fallback", exc)
+                    if isinstance(tts_engine, (SarvamTTSEngine, ChatterboxTTSEngine)):
+                        try_edge_fallback = True
+                        logger.warning(
+                            "%s streaming TTS failed (%s), failing over to EdgeTTSEngine",
+                            type(tts_engine).__name__,
+                            exc,
+                        )
+                    else:
+                        logger.warning("Streaming TTS failed (%s), trying offline neural fallback", exc)
                     log_event("tts_error", level="WARNING", backend=self.backend, error=str(exc))
+
+            if (
+                try_edge_fallback
+                and not self._barge_in_event.is_set()
+                and not _is_superseded()
+                and self._speak_with_edge_fallback(
+                    cleaned,
+                    on_level=_on_level,
+                    expected_gen=expected_gen,
+                    turn_stream=(
+                        usable_turn_stream
+                        if (
+                            usable_turn_stream is not None
+                            and not getattr(usable_turn_stream, "is_aborted", lambda: False)()
+                        )
+                        else None
+                    ),
+                    record_latency=not recorded_first,
+                    tts_t0=tts_t0,
+                )
+            ):
+                return not self._barge_in_event.is_set() and not _is_superseded()
 
             if (
                 not self._barge_in_event.is_set()
@@ -4276,6 +4891,7 @@ class PerlaLivePTY:
                 turn_gen != self._speech_gen
                 and not self._barge_in_event.is_set()
                 and not self._muted_event.is_set()
+                and not self._manual_stop_event.is_set()
             )
             if superseded:
                 # Leave Turn B's Thinking/Updated-query HUD and speak queue untouched; do NOT arm follow-up!
@@ -4383,10 +4999,11 @@ class PerlaLivePTY:
                                         if (
                                             eng_pre is not None
                                             and hasattr(eng_pre, "synthesize_stream")
+                                            and getattr(eng_pre, "is_loaded", True)
                                             and nxt_clean
                                         ):
                                             cur_gen = active_turn_gen
-                                            eff_r, eff_p = self._current_tts_prosody()
+                                            eff_r, eff_p = self._resolve_clause_prosody(nxt_clean)
                                             pending_next = (
                                                 nxt_clean,
                                                 _PrefetchedClauseStream(
@@ -4410,12 +5027,36 @@ class PerlaLivePTY:
                                     else:
                                         deferred_item = nxt
 
+                            if (
+                                active_turn_stream is not None
+                                and getattr(active_turn_stream, "is_aborted", lambda: False)()
+                                and not self._barge_in_event.is_set()
+                                and not self._stop_event.is_set()
+                            ):
+                                try:
+                                    active_turn_stream.finish(aborted=True)
+                                except Exception:
+                                    pass
+                                active_turn_stream = None
+
                             ok = self._speak_streaming_clause(
                                 clause_text,
                                 turn_stream=active_turn_stream,
                                 prefetched=pre_stream,
                                 expected_gen=active_turn_gen,
                             )
+                            if (
+                                ok
+                                and active_turn_stream is not None
+                                and getattr(active_turn_stream, "is_aborted", lambda: False)()
+                                and not self._barge_in_event.is_set()
+                                and not self._stop_event.is_set()
+                            ):
+                                try:
+                                    active_turn_stream.finish(aborted=True)
+                                except Exception:
+                                    pass
+                                active_turn_stream = None
                             if not ok:
                                 deferred_item = None
                                 _close_turn_stream(aborted=True)
@@ -4464,6 +5105,7 @@ class PerlaLivePTY:
 
     def _process_pty_assistant_reply(self, content: str) -> None:
         """Apply active Voice Drill [MENTOR_EVAL] progression and queue PTY assistant speech."""
+        self._cancel_backchannel()
         self._clear_inflight_query()
         final_content = content
         drill_completed = False
@@ -5775,6 +6417,24 @@ class PerlaLivePTY:
                 logger.debug("STT idle unload check skipped: %s", exc)
         return unloaded
 
+    def _maybe_unload_idle_tts(
+        self,
+        *,
+        now: Optional[float] = None,
+    ) -> bool:
+        """Non-blocking TTS memory hygiene check for standby and mute (Chatterbox / Qwen3 MLX)."""
+        if self._is_speaking.is_set() or self._stream_turn_active.is_set():
+            return False
+        with self._tts_lock:
+            tts_engine = self.tts
+        if tts_engine is None or not hasattr(tts_engine, "maybe_unload_if_idle"):
+            return False
+        try:
+            return bool(tts_engine.maybe_unload_if_idle(now=now))
+        except Exception as exc:
+            logger.debug("TTS idle unload check skipped: %s", exc)
+            return False
+
     def _voice_worker(self) -> None:
         """Background voice loop: standby (~1% CPU) -> Hey Perla -> inject into live PTY."""
         self._hud(
@@ -5805,12 +6465,14 @@ class PerlaLivePTY:
                             logger.debug("AudioCapture stop on mute ignored error: %s", exc)
                         # Immediately release heavy primary STT weights on mute without hurting wake latency
                         self._maybe_unload_idle_stt(force_primary=True)
+                        self._maybe_unload_idle_tts()
                         last_idle_check_ts = time.monotonic()
                     else:
                         now_m = time.monotonic()
                         if (now_m - last_idle_check_ts) >= idle_check_interval:
                             last_idle_check_ts = now_m
                             self._maybe_unload_idle_stt()
+                            self._maybe_unload_idle_tts()
                     time.sleep(0.08)
                     continue
 
@@ -6042,6 +6704,7 @@ class PerlaLivePTY:
                     if (now_idle - last_idle_check_ts) >= idle_check_interval:
                         last_idle_check_ts = now_idle
                         self._maybe_unload_idle_stt()
+                        self._maybe_unload_idle_tts()
                     if (
                         hasattr(self.capture, "is_stalled")
                         and self.capture.is_stalled(max_silence_seconds=5.0)
@@ -6089,6 +6752,7 @@ class PerlaLivePTY:
                             idle_silence_chunks = 0
                             last_idle_check_ts = time.monotonic()
                             self._maybe_unload_idle_stt()
+                            self._maybe_unload_idle_tts()
                         continue
 
                     idle_silence_chunks = 0
@@ -6487,9 +7151,9 @@ class PerlaLivePTY:
                 self.vad.load()
             if self.tts is not None:
                 try:
-                    self.tts.load()
-                    if self.is_standalone and self.config.brain.backchannels_enabled:
-                        self.backchannels.warm_async(self.tts)
+                    if not isinstance(self.tts, ChatterboxTTSEngine):
+                        self.tts.load()
+                    self._warm_backchannels_async()
                 except Exception as e:
                     logger.warning("TTS init failed (%s), using macOS voice", e)
                     log_event("tts_init_error", level="WARNING", error=str(e))
@@ -6596,6 +7260,8 @@ class PerlaLivePTY:
             tts_engine = self.tts
             offline_tts = self._offline_tts
             self._offline_tts = None
+            edge_fb_tts = self._edge_fallback_tts
+            self._edge_fallback_tts = None
         if tts_engine is not None and hasattr(tts_engine, "close"):
             try:
                 tts_engine.close()
@@ -6604,6 +7270,11 @@ class PerlaLivePTY:
         if offline_tts is not None and offline_tts is not tts_engine:
             try:
                 offline_tts.close()
+            except Exception:
+                pass
+        if edge_fb_tts is not None and edge_fb_tts is not tts_engine and hasattr(edge_fb_tts, "close"):
+            try:
+                edge_fb_tts.close()
             except Exception:
                 pass
         self.hud.stop()

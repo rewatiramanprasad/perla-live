@@ -25,7 +25,11 @@ _DEFAULT_FADE_OUT_MS = 20.0
 _DEFAULT_FADE_IN_MS = 3.0
 _DEFAULT_SILENCE_TRIM_DB = -45.0
 _DEFAULT_SILENCE_KEEP_MS = 12.0
+_DEFAULT_TRAILING_KEEP_MS = 25.0
 _DEFAULT_ONSET_RAMP_MS = 5.0
+_DEFAULT_TRAILING_FADE_MS = 9.0
+_DEFAULT_CLAUSE_FADE_MS = 9.0
+_DEFAULT_CROSSFADE_MS = 8.0
 _DEFAULT_TARGET_DBFS = -18.0
 _DEFAULT_PEAK_CEILING = 0.92
 
@@ -47,11 +51,12 @@ def _to_float32(samples: np.ndarray) -> np.ndarray:
 
 
 def _soft_ceiling_limit(samples: np.ndarray, *, peak_ceiling: float = _DEFAULT_PEAK_CEILING) -> np.ndarray:
-    """Apply a smooth soft-knee tanh ceiling limiter so peaks never clip or exceed `peak_ceiling`."""
+    """Apply a smooth soft-knee tanh ceiling limiter so peaks never clip or exceed `peak_ceiling` (<= 0.95)."""
     arr = np.nan_to_num(np.asarray(samples, dtype=np.float32), nan=0.0, posinf=1.0, neginf=-1.0)
     if arr.size == 0:
         return arr
-    ceiling = float(np.clip(peak_ceiling, 0.2, 0.99))
+    raw_ceiling = float(peak_ceiling) if np.isfinite(peak_ceiling) else _DEFAULT_PEAK_CEILING
+    ceiling = float(np.clip(raw_ceiling, 0.2, 0.95))
     max_abs = float(np.max(np.abs(arr)))
     if max_abs <= ceiling:
         return arr
@@ -98,6 +103,174 @@ def trim_leading_silence(
     return trimmed
 
 
+def trim_trailing_silence(
+    samples: np.ndarray,
+    sample_rate: int = 24000,
+    *,
+    threshold_db: float = _DEFAULT_SILENCE_TRIM_DB,
+    keep_ms: float = _DEFAULT_TRAILING_KEEP_MS,
+    fade_out_ms: float = _DEFAULT_TRAILING_FADE_MS,
+) -> np.ndarray:
+    """Trim excessive trailing silence below `threshold_db` (-45 dBFS) while preserving a 25ms decay pad."""
+    arr = _to_float32(samples).reshape(-1)
+    if arr.size == 0:
+        return arr
+    sr = max(1, int(sample_rate))
+    thresh = float(10.0 ** (float(threshold_db) / 20.0))
+    above = np.flatnonzero(np.abs(arr) >= thresh)
+    if above.size == 0:
+        return arr
+    keep_samples = max(0, int(round(sr * max(0.0, float(keep_ms)) / 1000.0)))
+    last_idx = int(above[-1])
+    end = last_idx + 1 + keep_samples
+    if end >= arr.size:
+        return arr
+    trimmed = arr[:end].copy()
+    fade_len = min(trimmed.size, max(0, int(round(sr * max(0.0, float(fade_out_ms)) / 1000.0))))
+    if fade_len >= 2:
+        idx = np.arange(fade_len, dtype=np.float32)
+        fade = (0.5 * (1.0 + np.cos(np.pi * (idx + 0.5) / float(fade_len)))).astype(np.float32)
+        trimmed[-fade_len:] *= fade
+    elif fade_len == 1:
+        trimmed[-1] *= np.float32(0.5)
+    return trimmed
+
+
+def _trim_silence(
+    samples: np.ndarray,
+    sample_rate: int = 24000,
+    *,
+    threshold_db: float = _DEFAULT_SILENCE_TRIM_DB,
+    leading_keep_ms: float = _DEFAULT_SILENCE_KEEP_MS,
+    trailing_keep_ms: float = _DEFAULT_TRAILING_KEEP_MS,
+    onset_ramp_ms: float = _DEFAULT_ONSET_RAMP_MS,
+    trailing_fade_ms: float = _DEFAULT_TRAILING_FADE_MS,
+) -> np.ndarray:
+    """Trim both excessive leading and trailing dead silence while preserving natural onset and decay pads."""
+    trimmed = trim_leading_silence(
+        samples,
+        sample_rate=sample_rate,
+        threshold_db=threshold_db,
+        keep_ms=leading_keep_ms,
+        onset_ramp_ms=onset_ramp_ms,
+    )
+    return trim_trailing_silence(
+        trimmed,
+        sample_rate=sample_rate,
+        threshold_db=threshold_db,
+        keep_ms=trailing_keep_ms,
+        fade_out_ms=trailing_fade_ms,
+    )
+
+
+def apply_cosine_edge_fades(
+    samples: np.ndarray,
+    sample_rate: int = 24000,
+    *,
+    fade_in_ms: float = _DEFAULT_CLAUSE_FADE_MS,
+    fade_out_ms: float = _DEFAULT_CLAUSE_FADE_MS,
+) -> np.ndarray:
+    """Apply smooth raised-cosine fade-in/fade-out micro-ramps (8-10ms) at clause edges to prevent clicks."""
+    arr = _to_float32(samples).reshape(-1)
+    if arr.size == 0:
+        return arr
+    sr = max(1, int(sample_rate))
+    fi = max(0, int(round(sr * max(0.0, float(fade_in_ms)) / 1000.0)))
+    fo = max(0, int(round(sr * max(0.0, float(fade_out_ms)) / 1000.0)))
+    if fi == 0 and fo == 0:
+        return arr
+    out = arr.copy()
+    if fi + fo > out.size:
+        half = out.size // 2
+        if fi > 0 and fo > 0:
+            fi = min(fi, half)
+            fo = min(fo, out.size - fi)
+        else:
+            fi = min(fi, out.size)
+            fo = min(fo, out.size)
+    if fi >= 2:
+        idx = np.arange(fi, dtype=np.float32)
+        env = (0.5 * (1.0 - np.cos(np.pi * (idx + 0.5) / float(fi)))).astype(np.float32)
+        out[:fi] *= env
+    elif fi == 1:
+        out[0] *= np.float32(0.5)
+    if fo >= 2:
+        idx = np.arange(fo, dtype=np.float32)
+        env = (0.5 * (1.0 + np.cos(np.pi * (idx + 0.5) / float(fo)))).astype(np.float32)
+        out[-fo:] *= env
+    elif fo == 1:
+        out[-1] *= np.float32(0.5)
+    return out
+
+
+def crossfade_overlap_add(
+    tail: np.ndarray,
+    head: np.ndarray,
+    sample_rate: int = 24000,
+    *,
+    crossfade_ms: float = _DEFAULT_CROSSFADE_MS,
+) -> np.ndarray:
+    """Join two consecutive audio segments with a constant-sum raised-cosine overlap-add crossfade."""
+    t_arr = _to_float32(tail).reshape(-1)
+    h_arr = _to_float32(head).reshape(-1)
+    if t_arr.size == 0:
+        return h_arr
+    if h_arr.size == 0:
+        return t_arr
+    sr = max(1, int(sample_rate))
+    ov = min(
+        t_arr.size,
+        h_arr.size,
+        max(0, int(round(sr * max(0.0, float(crossfade_ms)) / 1000.0))),
+    )
+    if ov < 2:
+        return np.concatenate([t_arr, h_arr])
+    idx = np.arange(ov, dtype=np.float32)
+    fade_out = (0.5 * (1.0 + np.cos(np.pi * (idx + 0.5) / float(ov)))).astype(np.float32)
+    fade_in = (1.0 - fade_out).astype(np.float32)
+    blended = _soft_ceiling_limit(
+        (t_arr[-ov:] * fade_out + h_arr[:ov] * fade_in).astype(np.float32),
+        peak_ceiling=_DEFAULT_PEAK_CEILING,
+    )
+    parts: list[np.ndarray] = []
+    if t_arr.size > ov:
+        parts.append(t_arr[:-ov])
+    parts.append(blended)
+    if h_arr.size > ov:
+        parts.append(h_arr[ov:])
+    return np.concatenate(parts)
+
+
+def compute_inter_clause_pause_ms(text: str) -> int:
+    """Return a natural punctuation-aware inter-clause pause duration in milliseconds.
+
+    - Ellipsis (`...`, `…`) -> 180 ms
+    - Sentence end (`.`, `?`, `!`, `।`) -> 150 ms
+    - Mid-sentence pause (`,`, `;`, `:`, `—`, `–`, ` - `) -> 65 ms
+    - Default / no trailing punctuation -> 85 ms
+    """
+    if not text:
+        return 85
+    raw = str(text)
+    stripped = raw.rstrip()
+    if not stripped:
+        return 85
+    core = stripped.rstrip("\"'”’)]}").rstrip()
+    if not core:
+        return 85
+    if core.endswith("...") or core.endswith("…"):
+        return 180
+    if core[-1] in (".", "?", "!", "।"):
+        return 150
+    if (
+        core[-1] in (",", ";", ":", "—", "–")
+        or core.endswith(" -")
+        or raw.endswith(" - ")
+    ):
+        return 65
+    return 85
+
+
 def normalize_audio_loudness(
     samples: np.ndarray,
     *,
@@ -114,13 +287,13 @@ def normalize_audio_loudness(
     active = arr[np.abs(arr) >= silence_floor]
     ref = active if active.size >= max(16, arr.size // 20) else arr
     rms = float(np.sqrt(np.mean(ref * ref)))
-    if rms < silence_floor:
+    if not np.isfinite(rms) or rms < silence_floor:
         return arr
     target_rms = float(10.0 ** (float(target_dbfs) / 20.0))
     min_gain = float(10.0 ** (float(min_gain_db) / 20.0))
     max_gain = float(10.0 ** (float(max_gain_db) / 20.0))
     gain = float(np.clip(target_rms / rms, min_gain, max_gain))
-    scaled = (arr * gain).astype(np.float32)
+    scaled = (arr * np.float32(gain)).astype(np.float32)
     return _soft_ceiling_limit(scaled, peak_ceiling=peak_ceiling)
 
 
@@ -195,36 +368,145 @@ class _LeadingSilenceTrimmer:
         return out
 
 
+class _TrailingSilenceTrimmer:
+    """Streaming trailing-silence trimmer with bounded lookahead holdback.
+
+    Emits confirmed speech immediately with only a minimal `hold_samples` (~9 ms) latency
+    while holding potential trailing dead air so silence below `threshold_db` (-45 dBFS)
+    is trimmed to a `keep_ms` (25 ms) natural decay pad at clause EOF without clipping
+    mid-clause pauses or word-final fricatives.
+    """
+
+    def __init__(
+        self,
+        sample_rate: int = 24000,
+        *,
+        threshold_db: float = _DEFAULT_SILENCE_TRIM_DB,
+        keep_ms: float = _DEFAULT_TRAILING_KEEP_MS,
+        hold_ms: float = _DEFAULT_TRAILING_FADE_MS,
+        max_hold_ms: float = 600.0,
+        trim_enabled: bool = True,
+    ) -> None:
+        self.sample_rate = max(1, int(sample_rate))
+        self.thresh = float(10.0 ** (float(threshold_db) / 20.0))
+        self.keep_samples = max(0, int(round(self.sample_rate * max(0.0, float(keep_ms)) / 1000.0)))
+        self.hold_samples = max(1, int(round(self.sample_rate * max(0.0, float(hold_ms)) / 1000.0)))
+        self.max_hold_samples = max(
+            self.hold_samples + self.keep_samples + 1,
+            int(round(self.sample_rate * max(50.0, float(max_hold_ms)) / 1000.0)),
+        )
+        self.trim_enabled = bool(trim_enabled)
+        self._held = np.zeros(0, dtype=np.float32)
+        self._saw_active = False
+
+    def process(self, chunk: np.ndarray) -> np.ndarray:
+        arr = np.asarray(chunk, dtype=np.float32).reshape(-1)
+        if arr.size == 0:
+            return arr
+
+        buf = np.concatenate([self._held, arr]) if self._held.size > 0 else arr
+
+        if not self.trim_enabled:
+            if buf.size <= self.hold_samples:
+                self._held = buf.copy()
+                return np.zeros(0, dtype=np.float32)
+            emit_end = buf.size - self.hold_samples
+            self._held = buf[emit_end:].copy()
+            return buf[:emit_end]
+
+        above = np.flatnonzero(np.abs(buf) >= self.thresh)
+        if above.size > 0:
+            self._saw_active = True
+            last_active = int(above[-1])
+            emit_end = max(0, (last_active + 1) - self.hold_samples)
+            if emit_end > 0:
+                out = buf[:emit_end]
+                self._held = buf[emit_end:].copy()
+                return out
+            if buf.size > self.max_hold_samples:
+                keep_tail = self.hold_samples + self.keep_samples
+                flush_end = max(0, buf.size - keep_tail)
+                if flush_end > 0:
+                    out = buf[:flush_end]
+                    self._held = buf[flush_end:].copy()
+                    return out
+            self._held = buf.copy()
+            return np.zeros(0, dtype=np.float32)
+
+        if buf.size > self.max_hold_samples:
+            keep_tail = self.hold_samples + self.keep_samples
+            flush_end = max(0, buf.size - keep_tail)
+            if flush_end > 0:
+                out = buf[:flush_end]
+                self._held = buf[flush_end:].copy()
+                return out
+        self._held = buf.copy()
+        return np.zeros(0, dtype=np.float32)
+
+    def flush(self) -> np.ndarray:
+        if self._held.size == 0:
+            return np.zeros(0, dtype=np.float32)
+        buf = self._held
+        self._held = np.zeros(0, dtype=np.float32)
+        if not self.trim_enabled or not self._saw_active:
+            return buf
+        above = np.flatnonzero(np.abs(buf) >= self.thresh)
+        if above.size == 0:
+            end = min(buf.size, self.keep_samples)
+            return buf[:end].copy()
+        last_idx = int(above[-1])
+        end = min(buf.size, last_idx + 1 + self.keep_samples)
+        return buf[:end].copy()
+
+
 class _RunningLoudnessNormalizer:
-    """Smooth per-chunk RMS loudness leveler + peak-safe soft limiter for streaming playback."""
+    """Smooth per-chunk RMS loudness leveler + peak-safe soft limiter for streaming playback.
+
+    Locks immediately onto `target_dbfs` on the first active speech chunk so initial clauses
+    never suffer a volume jump relative to subsequent clauses, while preventing NaN/Inf
+    propagation and soft-limiting peaks strictly below `peak_ceiling` (<= 0.95).
+    """
 
     def __init__(
         self,
         *,
         target_dbfs: float = _DEFAULT_TARGET_DBFS,
         peak_ceiling: float = _DEFAULT_PEAK_CEILING,
-        max_gain_db: float = 10.0,
-        min_gain_db: float = -12.0,
+        max_gain_db: float = 12.0,
+        min_gain_db: float = -18.0,
         smoothing: float = 0.25,
         silence_floor: float = 1e-3,
     ) -> None:
         self.target_rms = float(10.0 ** (float(target_dbfs) / 20.0))
-        self.peak_ceiling = float(peak_ceiling)
+        raw_ceiling = float(peak_ceiling) if np.isfinite(peak_ceiling) else _DEFAULT_PEAK_CEILING
+        self.peak_ceiling = float(np.clip(raw_ceiling, 0.2, 0.95))
         self.max_gain = float(10.0 ** (float(max_gain_db) / 20.0))
         self.min_gain = float(10.0 ** (float(min_gain_db) / 20.0))
         self.smoothing = float(np.clip(smoothing, 0.05, 1.0))
         self.silence_floor = float(silence_floor)
         self._gain = 1.0
+        self._initialized = False
+
+    def reset(self) -> None:
+        """Reset initial loudness lock for a new clause."""
+        self._gain = 1.0
+        self._initialized = False
 
     def process(self, chunk: np.ndarray) -> np.ndarray:
-        arr = np.asarray(chunk, dtype=np.float32).reshape(-1)
+        arr = _to_float32(chunk).reshape(-1)
         if arr.size == 0:
             return arr
-        rms = float(np.sqrt(np.mean(arr * arr)))
-        if rms >= self.silence_floor:
+        active = arr[np.abs(arr) >= self.silence_floor]
+        ref = active if active.size >= max(16, arr.size // 20) else arr
+        rms = float(np.sqrt(np.mean(ref * ref)))
+        if np.isfinite(rms) and rms >= self.silence_floor:
             desired = float(np.clip(self.target_rms / rms, self.min_gain, self.max_gain))
-            self._gain = (1.0 - self.smoothing) * self._gain + self.smoothing * desired
-        scaled = (arr * self._gain).astype(np.float32)
+            if not self._initialized:
+                self._gain = desired
+                self._initialized = True
+            else:
+                self._gain = (1.0 - self.smoothing) * self._gain + self.smoothing * desired
+        scaled = (arr * np.float32(self._gain)).astype(np.float32)
         return _soft_ceiling_limit(scaled, peak_ceiling=self.peak_ceiling)
 
 
@@ -485,6 +767,8 @@ class _TurnAudioStream:
         callback_stop_cls: Any,
         supports_blocksize: bool,
         cancel_event: Optional[threading.Event] = None,
+        crossfade_ms: float = 0.0,
+        edge_fade_ms: float = _DEFAULT_CLAUSE_FADE_MS,
     ) -> None:
         self._pb = playback
         self.sample_rate = max(1, int(sample_rate))
@@ -494,6 +778,8 @@ class _TurnAudioStream:
         self._callback_stop_cls = callback_stop_cls
         self._supports_blocksize = supports_blocksize
         self._cancel_event = cancel_event
+        self._crossfade_ms = max(0.0, float(crossfade_ms))
+        self._edge_fade_ms = max(0.0, float(edge_fade_ms))
 
         self._stream: Any = None
         self._cb_state: Optional[_CallbackStreamState] = None
@@ -501,6 +787,30 @@ class _TurnAudioStream:
         self._finished = False
         self._clauses_fed = 0
         self._normalizer = _RunningLoudnessNormalizer()
+        self._pending_pause_ms: Optional[float] = None
+        self._pending_crossfade_tail: np.ndarray = np.zeros(0, dtype=np.float32)
+        self._pending_crossfade_sr: int = self.sample_rate
+
+    def _flush_pending_crossfade_tail(
+        self,
+        *,
+        fade_out_ms: float,
+        on_level: Optional[Callable[[float], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> bool:
+        if self._pending_crossfade_tail.size == 0:
+            return not self.is_aborted(cancel_event)
+        tail = self._pending_crossfade_tail
+        tail_sr = self._pending_crossfade_sr
+        self._pending_crossfade_tail = np.zeros(0, dtype=np.float32)
+        if fade_out_ms > 0.0:
+            tail = apply_cosine_edge_fades(
+                tail,
+                sample_rate=tail_sr,
+                fade_in_ms=0.0,
+                fade_out_ms=fade_out_ms,
+            )
+        return self._push_segment(tail, on_level=on_level, cancel_event=cancel_event)
 
     def is_aborted(self, extra_cancel: Optional[threading.Event] = None) -> bool:
         return (
@@ -657,14 +967,191 @@ class _TurnAudioStream:
         trim_silence: bool = True,
         normalize: bool = True,
         inter_clause_pause_ms: float = 55.0,
+        pause_ms: Optional[int] = None,
+        clause_text: str = "",
+        edge_fade_ms: Optional[float] = None,
+        crossfade_ms: Optional[float] = None,
     ) -> bool:
         """Feed one clause's PCM chunks into the persistent turn stream without closing CoreAudio."""
         if self._finished or self.is_aborted(cancel_event):
             return False
 
-        trimmer: Optional[_LeadingSilenceTrimmer] = None
+        eff_edge_fade_ms = (
+            self._edge_fade_ms if edge_fade_ms is None else max(0.0, float(edge_fade_ms))
+        )
+        eff_crossfade_ms = (
+            self._crossfade_ms if crossfade_ms is None else max(0.0, float(crossfade_ms))
+        )
+
+        # Resolve inter-clause pause before this clause (when `_clauses_fed > 0`)
+        if self._clauses_fed > 0:
+            if pause_ms is not None:
+                effective_pause_ms = max(0.0, float(pause_ms))
+            elif self._pending_pause_ms is not None:
+                effective_pause_ms = max(0.0, float(self._pending_pause_ms))
+            elif clause_text:
+                effective_pause_ms = float(compute_inter_clause_pause_ms(clause_text))
+            else:
+                effective_pause_ms = max(0.0, float(inter_clause_pause_ms))
+        else:
+            effective_pause_ms = 0.0
+
+        # Reset loudness lock at clause boundary so clause 1 and clause 2+ hit identical -18 dBFS target
+        if normalize:
+            self._normalizer.reset()
+
+        lead_trimmer: Optional[_LeadingSilenceTrimmer] = None
+        tail_trimmer: Optional[_TrailingSilenceTrimmer] = None
         sub_block = max(256, int(self.sample_rate * 0.04))
         clause_audio_started = False
+        fade_in_samples = 0
+        fade_in_pos = 0
+        need_tail_holder = trim_silence or eff_edge_fade_ms > 0.0 or eff_crossfade_ms > 0.0
+        hold_ms = max(eff_edge_fade_ms, eff_crossfade_ms, 1.0)
+
+        def _ensure_stream_for_rate(target_sr: int) -> bool:
+            nonlocal sub_block, fade_in_samples
+            if self._stream is None or target_sr != self.sample_rate:
+                if self._stream is not None:
+                    if not self._flush_pending_crossfade_tail(
+                        fade_out_ms=eff_edge_fade_ms,
+                        on_level=on_level,
+                        cancel_event=cancel_event,
+                    ):
+                        return False
+                    if not self._drain_current():
+                        return False
+                    self._close_current(aborted=False)
+                if not self._open_for_rate(target_sr):
+                    return False
+                sub_block = max(256, int(self.sample_rate * 0.04))
+            fade_in_samples = max(0, int(round(self.sample_rate * eff_edge_fade_ms / 1000.0)))
+            return True
+
+        def _emit_normalized_audio(seg: np.ndarray, *, target_sr: int, is_final: bool) -> bool:
+            nonlocal clause_audio_started, fade_in_pos
+            if seg.size == 0:
+                return not self.is_aborted(cancel_event)
+            if not _ensure_stream_for_rate(target_sr):
+                return False
+
+            if normalize:
+                seg = self._normalizer.process(seg)
+            else:
+                seg = _soft_ceiling_limit(seg, peak_ceiling=_DEFAULT_PEAK_CEILING)
+
+            joined_via_crossfade = False
+            if not clause_audio_started:
+                clause_audio_started = True
+                if self._clauses_fed > 0:
+                    can_crossfade = (
+                        self._pending_crossfade_tail.size >= 2
+                        and self._pending_crossfade_sr == self.sample_rate
+                        and eff_crossfade_ms > 0.0
+                        and effective_pause_ms <= eff_crossfade_ms
+                    )
+                    if can_crossfade:
+                        prev_tail = self._pending_crossfade_tail
+                        self._pending_crossfade_tail = np.zeros(0, dtype=np.float32)
+                        seg = crossfade_overlap_add(
+                            prev_tail,
+                            seg,
+                            sample_rate=self.sample_rate,
+                            crossfade_ms=eff_crossfade_ms,
+                        )
+                        joined_via_crossfade = True
+                        fade_in_pos = fade_in_samples
+                    else:
+                        if not self._flush_pending_crossfade_tail(
+                            fade_out_ms=eff_edge_fade_ms,
+                            on_level=on_level,
+                            cancel_event=cancel_event,
+                        ):
+                            return False
+                        if effective_pause_ms > 0.0:
+                            pause_n = int(round(self.sample_rate * effective_pause_ms / 1000.0))
+                            if pause_n > 0:
+                                if not self._push_segment(
+                                    np.zeros(pause_n, dtype=np.float32),
+                                    cancel_event=cancel_event,
+                                ):
+                                    return False
+                if on_audio_start is not None:
+                    try:
+                        on_audio_start()
+                    except Exception:
+                        pass
+
+            if is_final:
+                if eff_crossfade_ms > 0.0:
+                    ov = max(2, int(round(self.sample_rate * eff_crossfade_ms / 1000.0)))
+                    if not joined_via_crossfade and fade_in_samples > 0 and fade_in_pos < fade_in_samples:
+                        rem = fade_in_samples - fade_in_pos
+                        take = min(seg.size, rem)
+                        if take > 0:
+                            idx = np.arange(fade_in_pos, fade_in_pos + take, dtype=np.float32)
+                            env = (
+                                0.5 * (1.0 - np.cos(np.pi * (idx + 0.5) / float(fade_in_samples)))
+                            ).astype(np.float32)
+                            seg = seg.copy()
+                            seg[:take] *= env
+                            fade_in_pos += take
+                    if seg.size > ov:
+                        self._pending_crossfade_tail = seg[-ov:].copy()
+                        self._pending_crossfade_sr = self.sample_rate
+                        seg = seg[:-ov]
+                    else:
+                        self._pending_crossfade_tail = seg.copy()
+                        self._pending_crossfade_sr = self.sample_rate
+                        return not self.is_aborted(cancel_event)
+                else:
+                    if not joined_via_crossfade and fade_in_pos == 0 and eff_edge_fade_ms > 0.0:
+                        seg = apply_cosine_edge_fades(
+                            seg,
+                            sample_rate=self.sample_rate,
+                            fade_in_ms=eff_edge_fade_ms,
+                            fade_out_ms=eff_edge_fade_ms,
+                        )
+                        fade_in_pos = fade_in_samples
+                    else:
+                        if not joined_via_crossfade and fade_in_samples > 0 and fade_in_pos < fade_in_samples:
+                            rem = fade_in_samples - fade_in_pos
+                            take = min(seg.size, rem)
+                            if take > 0:
+                                idx = np.arange(fade_in_pos, fade_in_pos + take, dtype=np.float32)
+                                env = (
+                                    0.5 * (1.0 - np.cos(np.pi * (idx + 0.5) / float(fade_in_samples)))
+                                ).astype(np.float32)
+                                seg = seg.copy()
+                                seg[:take] *= env
+                                fade_in_pos += take
+                        if eff_edge_fade_ms > 0.0:
+                            seg = apply_cosine_edge_fades(
+                                seg,
+                                sample_rate=self.sample_rate,
+                                fade_in_ms=0.0,
+                                fade_out_ms=eff_edge_fade_ms,
+                            )
+            else:
+                if not joined_via_crossfade and fade_in_samples > 0 and fade_in_pos < fade_in_samples:
+                    rem = fade_in_samples - fade_in_pos
+                    take = min(seg.size, rem)
+                    if take > 0:
+                        idx = np.arange(fade_in_pos, fade_in_pos + take, dtype=np.float32)
+                        env = (
+                            0.5 * (1.0 - np.cos(np.pi * (idx + 0.5) / float(fade_in_samples)))
+                        ).astype(np.float32)
+                        seg = seg.copy()
+                        seg[:take] *= env
+                        fade_in_pos += take
+
+            for start in range(0, seg.size, sub_block):
+                if self.is_aborted(cancel_event):
+                    return False
+                piece = seg[start : start + sub_block]
+                if not self._push_segment(piece, on_level=on_level, cancel_event=cancel_event):
+                    return False
+            return not self.is_aborted(cancel_event)
 
         for item in chunk_iter:
             if self.is_aborted(cancel_event):
@@ -683,65 +1170,65 @@ class _TurnAudioStream:
             if f32.size == 0:
                 continue
 
+            # If sample rate changes mid-clause, flush previous rate's trailing trimmer first
+            if tail_trimmer is not None and tail_trimmer.sample_rate != chunk_sr:
+                prev_tail = tail_trimmer.flush()
+                if prev_tail.size > 0:
+                    if not _emit_normalized_audio(prev_tail, target_sr=tail_trimmer.sample_rate, is_final=False):
+                        return False
+                tail_trimmer = None
+
             if trim_silence:
-                if trimmer is None or trimmer.sample_rate != chunk_sr:
-                    trimmer = _LeadingSilenceTrimmer(sample_rate=chunk_sr)
-                f32 = trimmer.process(f32)
+                if lead_trimmer is None or lead_trimmer.sample_rate != chunk_sr:
+                    lead_trimmer = _LeadingSilenceTrimmer(sample_rate=chunk_sr)
+                f32 = lead_trimmer.process(f32)
                 if f32.size == 0:
                     continue
 
-            if self._stream is None or chunk_sr != self.sample_rate:
-                if self._stream is not None:
-                    if not self._drain_current():
-                        return False
-                    self._close_current(aborted=False)
-                if not self._open_for_rate(chunk_sr):
-                    return False
-                sub_block = max(256, int(self.sample_rate * 0.04))
+            if need_tail_holder:
+                if tail_trimmer is None or tail_trimmer.sample_rate != chunk_sr:
+                    tail_trimmer = _TrailingSilenceTrimmer(
+                        sample_rate=chunk_sr,
+                        threshold_db=_DEFAULT_SILENCE_TRIM_DB,
+                        keep_ms=_DEFAULT_TRAILING_KEEP_MS,
+                        hold_ms=hold_ms,
+                        trim_enabled=trim_silence,
+                    )
+                f32 = tail_trimmer.process(f32)
+                if f32.size == 0:
+                    continue
 
-            if not clause_audio_started:
-                clause_audio_started = True
-                if self._clauses_fed > 0 and inter_clause_pause_ms > 0.0:
-                    pause_n = int(round(self.sample_rate * float(inter_clause_pause_ms) / 1000.0))
-                    if pause_n > 0:
-                        if not self._push_segment(
-                            np.zeros(pause_n, dtype=np.float32),
-                            cancel_event=cancel_event,
-                        ):
+            if not _emit_normalized_audio(f32, target_sr=chunk_sr, is_final=False):
+                return False
+
+        if not self.is_aborted(cancel_event):
+            if lead_trimmer is not None and not clause_audio_started:
+                lead_tail = lead_trimmer.flush()
+                if lead_tail.size > 0:
+                    if tail_trimmer is not None:
+                        emitted = tail_trimmer.process(lead_tail)
+                        if emitted.size > 0:
+                            if not _emit_normalized_audio(emitted, target_sr=lead_trimmer.sample_rate, is_final=False):
+                                return False
+                    else:
+                        if not _emit_normalized_audio(lead_tail, target_sr=lead_trimmer.sample_rate, is_final=True):
                             return False
-                if on_audio_start is not None:
-                    try:
-                        on_audio_start()
-                    except Exception:
-                        pass
 
-            if normalize:
-                f32 = self._normalizer.process(f32)
-
-            for start in range(0, f32.size, sub_block):
-                if self.is_aborted(cancel_event):
-                    return False
-                seg = f32[start : start + sub_block]
-                if not self._push_segment(seg, on_level=on_level, cancel_event=cancel_event):
-                    return False
-
-        if trimmer is not None and not clause_audio_started:
-            tail = trimmer.flush()
-            if tail.size > 0 and not self.is_aborted(cancel_event):
-                if self._stream is None:
-                    if not self._open_for_rate(self.sample_rate):
+            if tail_trimmer is not None:
+                final_tail = tail_trimmer.flush()
+                if final_tail.size > 0:
+                    if not _emit_normalized_audio(final_tail, target_sr=tail_trimmer.sample_rate, is_final=True):
                         return False
-                if on_audio_start is not None:
-                    try:
-                        on_audio_start()
-                    except Exception:
-                        pass
-                if not self._push_segment(tail, on_level=on_level, cancel_event=cancel_event):
-                    return False
-                clause_audio_started = True
 
         if clause_audio_started:
+            was_first_clause = self._clauses_fed == 0
             self._clauses_fed += 1
+            if clause_text:
+                self._pending_pause_ms = float(compute_inter_clause_pause_ms(clause_text))
+            elif was_first_clause and pause_ms is not None:
+                self._pending_pause_ms = max(0.0, float(pause_ms))
+            else:
+                self._pending_pause_ms = None
         return not self.is_aborted(cancel_event)
 
     def finish(
@@ -757,7 +1244,15 @@ class _TurnAudioStream:
         completed = not aborted and not self.is_aborted()
         try:
             if completed and self._stream is not None:
-                completed = self._drain_current()
+                if self._pending_crossfade_tail.size > 0:
+                    completed = self._flush_pending_crossfade_tail(
+                        fade_out_ms=self._edge_fade_ms,
+                        on_level=on_level,
+                    )
+                if completed:
+                    completed = self._drain_current()
+            else:
+                self._pending_crossfade_tail = np.zeros(0, dtype=np.float32)
         finally:
             if on_level is not None:
                 try:
@@ -849,6 +1344,8 @@ class AudioPlayback:
         sample_rate: int = 24000,
         *,
         cancel_event: Optional[threading.Event] = None,
+        crossfade_ms: float = 0.0,
+        edge_fade_ms: float = _DEFAULT_CLAUSE_FADE_MS,
     ) -> Optional[_TurnAudioStream]:
         """Begin a persistent callback-driven turn stream spanning multiple consecutive clauses.
 
@@ -891,6 +1388,8 @@ class AudioPlayback:
             callback_stop_cls=callback_stop_cls,
             supports_blocksize=supports_blocksize,
             cancel_event=cancel_event,
+            crossfade_ms=crossfade_ms,
+            edge_fade_ms=edge_fade_ms,
         )
 
     def play_pcm_stream(
@@ -903,6 +1402,7 @@ class AudioPlayback:
         on_audio_start: Optional[Callable[[], None]] = None,
         trim_silence: bool = True,
         normalize: bool = True,
+        edge_fade_ms: float = _DEFAULT_CLAUSE_FADE_MS,
     ) -> bool:
         """
         Stream PCM chunks directly to `sounddevice.OutputStream` with zero disk files.
@@ -969,6 +1469,8 @@ class AudioPlayback:
         used_stream = False
         audio_started = False
         trimmer: Optional[_LeadingSilenceTrimmer] = None
+        tail_trimmer: Optional[_TrailingSilenceTrimmer] = None
+        eff_edge_fade_ms = max(0.0, float(edge_fade_ms))
         normalizer = _RunningLoudnessNormalizer() if normalize else None
 
         def _drain_callback_stream(target_stream: Any, state: Optional[_CallbackStreamState], *, sr_val: int) -> bool:
@@ -1108,6 +1610,77 @@ class AudioPlayback:
                 raise
             return new_stream, None
 
+        def _write_processed_segment(
+            seg_data: np.ndarray,
+            *,
+            seg_sr: int,
+            apply_fade_out: bool = False,
+        ) -> bool:
+            nonlocal stream, cb_state, active_sr, sub_block, used_stream, audio_started
+            if seg_data.size == 0:
+                return not _aborted()
+            if normalizer is not None:
+                seg_data = normalizer.process(seg_data)
+            if apply_fade_out and eff_edge_fade_ms > 0.0:
+                seg_data = apply_cosine_edge_fades(
+                    seg_data,
+                    sample_rate=seg_sr,
+                    fade_in_ms=0.0,
+                    fade_out_ms=eff_edge_fade_ms,
+                )
+            if stream is None or seg_sr != active_sr:
+                if stream is not None:
+                    if cb_state is not None:
+                        if not _drain_callback_stream(stream, cb_state, sr_val=active_sr):
+                            return False
+                    _close_stream_once(stream, aborted=False, state=cb_state)
+                    stream = None
+                    cb_state = None
+                active_sr = seg_sr
+                sub_block = max(256, int(active_sr * 0.04))
+                try:
+                    stream, cb_state = _open_stream(active_sr)
+                    if stream is None:
+                        return False
+                    used_stream = True
+                except Exception:
+                    if not used_stream:
+                        fallback_chunks.append((seg_data, active_sr))
+                        raise
+                    raise
+
+            for start in range(0, seg_data.size, sub_block):
+                if _aborted():
+                    return False
+                seg = seg_data[start : start + sub_block]
+                if not audio_started and seg.size > 0:
+                    audio_started = True
+                    if on_audio_start is not None:
+                        try:
+                            on_audio_start()
+                        except Exception:
+                            pass
+                if on_level is not None and seg.size > 0:
+                    rms = float(np.sqrt(np.mean(seg**2)))
+                    on_level(rms)
+                if cb_state is not None:
+                    with cb_state.cond:
+                        while (
+                            cb_state.buf_samples >= cb_state.max_samples
+                            and not cb_state.aborted
+                            and not _aborted()
+                            and getattr(stream, "active", True)
+                        ):
+                            cb_state.cond.wait(timeout=0.015)
+                        if cb_state.aborted or _aborted():
+                            return False
+                        cb_state.buf.append(np.ascontiguousarray(seg, dtype=np.float32))
+                        cb_state.buf_samples += seg.size
+                        cb_state.cond.notify_all()
+                else:
+                    stream.write(seg.reshape(-1, 1))
+            return not _aborted()
+
         try:
             for item in chunk_iter:
                 if _aborted():
@@ -1126,90 +1699,68 @@ class AudioPlayback:
                 if f32.size == 0:
                     continue
 
+                if tail_trimmer is not None and tail_trimmer.sample_rate != chunk_sr:
+                    prev_tail = tail_trimmer.flush()
+                    if prev_tail.size > 0:
+                        if not _write_processed_segment(
+                            prev_tail,
+                            seg_sr=tail_trimmer.sample_rate,
+                            apply_fade_out=False,
+                        ):
+                            return False
+                    tail_trimmer = None
+
                 if trim_silence:
                     if trimmer is None or trimmer.sample_rate != chunk_sr:
                         trimmer = _LeadingSilenceTrimmer(sample_rate=chunk_sr)
                     f32 = trimmer.process(f32)
                     if f32.size == 0:
                         continue
+                    if tail_trimmer is None or tail_trimmer.sample_rate != chunk_sr:
+                        tail_trimmer = _TrailingSilenceTrimmer(
+                            sample_rate=chunk_sr,
+                            threshold_db=_DEFAULT_SILENCE_TRIM_DB,
+                            keep_ms=_DEFAULT_TRAILING_KEEP_MS,
+                            hold_ms=max(eff_edge_fade_ms, _DEFAULT_TRAILING_FADE_MS),
+                            trim_enabled=True,
+                        )
+                    f32 = tail_trimmer.process(f32)
+                    if f32.size == 0:
+                        continue
 
-                if normalizer is not None:
-                    f32 = normalizer.process(f32)
+                if not _write_processed_segment(f32, seg_sr=chunk_sr, apply_fade_out=False):
+                    return False
 
-                if stream is None or chunk_sr != active_sr:
-                    if stream is not None:
-                        if cb_state is not None:
-                            if not _drain_callback_stream(stream, cb_state, sr_val=active_sr):
-                                return False
-                        _close_stream_once(stream, aborted=False, state=cb_state)
-                        stream = None
-                        cb_state = None
-                    active_sr = chunk_sr
-                    sub_block = max(256, int(active_sr * 0.04))
-                    try:
-                        stream, cb_state = _open_stream(active_sr)
-                        if stream is None:
-                            return False
-                        used_stream = True
-                    except Exception:
-                        if not used_stream:
-                            fallback_chunks.append((f32, active_sr))
-                            raise
-                        raise
-
-                for start in range(0, f32.size, sub_block):
-                    if _aborted():
-                        return False
-                    seg = f32[start : start + sub_block]
-                    if not audio_started and seg.size > 0:
-                        audio_started = True
-                        if on_audio_start is not None:
-                            try:
-                                on_audio_start()
-                            except Exception:
-                                pass
-                    if on_level is not None and seg.size > 0:
-                        rms = float(np.sqrt(np.mean(seg**2)))
-                        on_level(rms)
-                    if cb_state is not None:
-                        with cb_state.cond:
-                            while (
-                                cb_state.buf_samples >= cb_state.max_samples
-                                and not cb_state.aborted
-                                and not _aborted()
-                                and getattr(stream, "active", True)
+            if not _aborted():
+                if trimmer is not None and not audio_started:
+                    lead_tail = trimmer.flush()
+                    if lead_tail.size > 0:
+                        if tail_trimmer is not None:
+                            emitted = tail_trimmer.process(lead_tail)
+                            if emitted.size > 0:
+                                if not _write_processed_segment(
+                                    emitted,
+                                    seg_sr=trimmer.sample_rate,
+                                    apply_fade_out=False,
+                                ):
+                                    return False
+                        else:
+                            if not _write_processed_segment(
+                                lead_tail,
+                                seg_sr=trimmer.sample_rate,
+                                apply_fade_out=True,
                             ):
-                                cb_state.cond.wait(timeout=0.015)
-                            if cb_state.aborted or _aborted():
                                 return False
-                            cb_state.buf.append(np.ascontiguousarray(seg, dtype=np.float32))
-                            cb_state.buf_samples += seg.size
-                            cb_state.cond.notify_all()
-                    else:
-                        stream.write(seg.reshape(-1, 1))
 
-            if trimmer is not None and not audio_started and not _aborted():
-                tail = trimmer.flush()
-                if tail.size > 0:
-                    if stream is None:
-                        stream, cb_state = _open_stream(active_sr)
-                        if stream is None:
+                if tail_trimmer is not None:
+                    final_tail = tail_trimmer.flush()
+                    if final_tail.size > 0:
+                        if not _write_processed_segment(
+                            final_tail,
+                            seg_sr=tail_trimmer.sample_rate,
+                            apply_fade_out=True,
+                        ):
                             return False
-                        used_stream = True
-                    audio_started = True
-                    if on_audio_start is not None:
-                        try:
-                            on_audio_start()
-                        except Exception:
-                            pass
-                    if cb_state is not None:
-                        with cb_state.cond:
-                            if not cb_state.aborted and not _aborted():
-                                cb_state.buf.append(np.ascontiguousarray(tail, dtype=np.float32))
-                                cb_state.buf_samples += tail.size
-                                cb_state.cond.notify_all()
-                    else:
-                        stream.write(tail.reshape(-1, 1))
 
             if stream is not None and cb_state is not None:
                 if not _drain_callback_stream(stream, cb_state, sr_val=active_sr):
@@ -1221,6 +1772,10 @@ class AudioPlayback:
                 return False
             if not used_stream:
                 logger.debug("OutputStream unavailable (%s), falling back to play_async", exc)
+                if tail_trimmer is not None:
+                    held_tail = tail_trimmer.flush()
+                    if held_tail.size > 0:
+                        fallback_chunks.append((held_tail, tail_trimmer.sample_rate))
                 # Collect any remaining chunks for fallback playback
                 try:
                     for item in chunk_iter:

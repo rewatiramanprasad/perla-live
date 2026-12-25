@@ -13,12 +13,13 @@ Cross-platform (macOS, Windows, Linux), zero-cost offline speech synthesis:
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Iterator, Optional
+from typing import Any, Callable, Iterable, Iterator, Optional
 
 import numpy as np
 
@@ -451,6 +452,76 @@ def _transliterate_plain_segment(segment: str) -> str:
     return _WORD_RE.sub(_replace_word, work)
 
 
+# Known sherpa-onnx Kokoro multi-lang v1.0 Hindi speaker IDs
+KOKORO_MULTI_LANG_HINDI_SPEAKERS: dict[str, int] = {
+    "hf_alpha": 32,
+    "hf_beta": 33,
+    "hm_omega": 34,
+    "hm_psi": 35,
+}
+DEFAULT_KOKORO_HINDI_SIDS: frozenset[int] = frozenset(KOKORO_MULTI_LANG_HINDI_SPEAKERS.values())
+
+
+def _is_hindi_kokoro_speaker_name(name: str) -> bool:
+    """Return True if a Kokoro speaker name denotes Hindi (e.g. `hf_alpha`, `hf_beta`, `hm_omega`)."""
+    low = (name or "").strip().lower()
+    if not low:
+        return False
+    return low.startswith(("hf_", "hm_", "hi_", "hi-")) or "hindi" in low
+
+
+def _load_kokoro_speaker_map(model_dir: Path) -> dict[int, str]:
+    """Load optional Kokoro speaker ID -> voice name metadata from `model_dir`."""
+    mapping: dict[int, str] = {}
+    for json_name in ("speaker_map.json", "voices.json", "speakers.json"):
+        p = model_dir / json_name
+        if not p.is_file():
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            continue
+        if isinstance(data, list):
+            for idx, item in enumerate(data):
+                if isinstance(item, str) and item.strip():
+                    mapping[idx] = item.strip()
+        elif isinstance(data, dict):
+            for k, v in data.items():
+                if isinstance(v, int) and isinstance(k, str) and k.strip():
+                    mapping[int(v)] = k.strip()
+                elif str(k).isdigit() and isinstance(v, str) and v.strip():
+                    mapping[int(k)] = v.strip()
+        if mapping:
+            return mapping
+
+    for txt_name in ("voices.txt", "speakers.txt"):
+        p = model_dir / txt_name
+        if not p.is_file():
+            continue
+        try:
+            lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        auto_idx = 0
+        for raw in lines:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = re.split(r"[\s:=,\t]+", line)
+            parts = [tok for tok in parts if tok]
+            if len(parts) >= 2 and parts[0].isdigit():
+                mapping[int(parts[0])] = parts[1]
+            elif len(parts) >= 2 and parts[1].isdigit():
+                mapping[int(parts[1])] = parts[0]
+            else:
+                mapping[auto_idx] = parts[0]
+                auto_idx += 1
+        if mapping:
+            return mapping
+
+    return mapping
+
+
 @dataclass(frozen=True)
 class OfflineTTSModelLayout:
     """Discovered on-disk layout for a sherpa-onnx Piper VITS or Kokoro offline TTS model."""
@@ -463,9 +534,18 @@ class OfflineTTSModelLayout:
     voices_path: Optional[Path] = None
     lexicon_path: Optional[Path] = None
     is_hindi: bool = False
+    is_multilingual: bool = False
+    hindi_sids: frozenset[int] = frozenset()
+    speaker_map: tuple[tuple[int, str], ...] = ()
 
 
-def inspect_offline_tts_dir(model_dir: Path) -> Optional[OfflineTTSModelLayout]:
+def inspect_offline_tts_dir(
+    model_dir: Path,
+    *,
+    sid: Optional[int] = None,
+    speaker: Optional[str] = None,
+    kokoro_hindi_sids: Optional[Iterable[int]] = None,
+) -> Optional[OfflineTTSModelLayout]:
     """Inspect a single directory and return its Piper VITS or Kokoro layout if valid."""
     if not model_dir.is_dir():
         return None
@@ -488,6 +568,33 @@ def inspect_offline_tts_dir(model_dir: Path) -> Optional[OfflineTTSModelLayout]:
         and kokoro_voices.stat().st_size > 0
         and data_dir is not None
     ):
+        lname_dir = model_dir.name.lower()
+        speaker_map_dict = _load_kokoro_speaker_map(model_dir)
+        is_multilingual = any(
+            tok in lname_dir for tok in ("multi-lang", "multi_lang", "multilang")
+        )
+        dir_is_hindi = any(tok in lname_dir for tok in ("hi_in", "hi-in", "hindi"))
+
+        if kokoro_hindi_sids is not None:
+            resolved_hindi_sids = frozenset(int(x) for x in kokoro_hindi_sids)
+        else:
+            from_meta = frozenset(
+                s for s, name in speaker_map_dict.items() if _is_hindi_kokoro_speaker_name(name)
+            )
+            if from_meta:
+                resolved_hindi_sids = from_meta
+            elif is_multilingual:
+                resolved_hindi_sids = DEFAULT_KOKORO_HINDI_SIDS
+            else:
+                resolved_hindi_sids = frozenset()
+
+        if speaker is not None and str(speaker).strip():
+            is_hindi = _is_hindi_kokoro_speaker_name(speaker)
+        elif sid is not None:
+            is_hindi = (int(sid) in resolved_hindi_sids) or dir_is_hindi
+        else:
+            is_hindi = dir_is_hindi
+
         return OfflineTTSModelLayout(
             kind="kokoro",
             model_dir=model_dir,
@@ -496,7 +603,10 @@ def inspect_offline_tts_dir(model_dir: Path) -> Optional[OfflineTTSModelLayout]:
             data_dir=data_dir,
             voices_path=kokoro_voices,
             lexicon_path=lexicon_path,
-            is_hindi=False,
+            is_hindi=is_hindi,
+            is_multilingual=is_multilingual,
+            hindi_sids=resolved_hindi_sids,
+            speaker_map=tuple(sorted(speaker_map_dict.items())),
         )
 
     # 2. Piper VITS layout: *.onnx + tokens.txt + espeak-ng-data
@@ -609,6 +719,8 @@ class SherpaOfflineTTSEngine:
         models_dir: Optional[str | Path] = None,
         speed: float = 1.0,
         sid: int = 0,
+        speaker: Optional[str] = None,
+        kokoro_hindi_sids: Optional[Iterable[int]] = None,
         num_threads: int = 2,
         provider: str = "cpu",
         transliterate_hinglish: bool = True,
@@ -618,6 +730,10 @@ class SherpaOfflineTTSEngine:
         self.models_dir = Path(models_dir).expanduser() if models_dir is not None else None
         self.speed = max(0.5, min(2.0, float(speed)))
         self.sid = max(0, int(sid))
+        self.speaker: Optional[str] = (speaker or "").strip() or None
+        self.kokoro_hindi_sids: Optional[frozenset[int]] = (
+            frozenset(int(x) for x in kokoro_hindi_sids) if kokoro_hindi_sids is not None else None
+        )
         self.num_threads = max(1, int(num_threads))
         self.provider = (provider or "cpu").strip() or "cpu"
         self.transliterate_hinglish = bool(transliterate_hinglish)
@@ -645,6 +761,38 @@ class SherpaOfflineTTSEngine:
         """Discover a valid Piper VITS or Kokoro model without initializing ONNX."""
         return discover_offline_tts_layout(self.model_dir, models_dir=self.models_dir)
 
+    def _resolve_speaker_sid(self, layout: OfflineTTSModelLayout) -> None:
+        """Resolve named Kokoro speaker (e.g. `hf_alpha`, `hf_beta`) into numeric `self.sid`."""
+        if not self.speaker or layout.kind != "kokoro":
+            return
+        wanted = self.speaker.strip().lower()
+        for sid_num, name in layout.speaker_map:
+            if name.strip().lower() == wanted:
+                self.sid = int(sid_num)
+                return
+        if wanted in KOKORO_MULTI_LANG_HINDI_SPEAKERS and self.sid == 0:
+            self.sid = KOKORO_MULTI_LANG_HINDI_SPEAKERS[wanted]
+
+    def _is_hindi_active(self, layout: Optional[OfflineTTSModelLayout] = None) -> bool:
+        """Return True when the active layout + speaker/sid speaks Hindi (triggers transliteration)."""
+        lay = layout if layout is not None else self._layout
+        if lay is None:
+            return False
+        if lay.is_hindi:
+            return True
+        if lay.kind == "kokoro":
+            if self.speaker and _is_hindi_kokoro_speaker_name(self.speaker):
+                return True
+            if self.kokoro_hindi_sids is not None:
+                return self.sid in self.kokoro_hindi_sids
+            if lay.hindi_sids and self.sid in lay.hindi_sids:
+                return True
+        return False
+
+    @property
+    def is_hindi_speaker(self) -> bool:
+        return self._is_hindi_active()
+
     def load(self) -> bool:
         """Load the discovered `sherpa-onnx` offline TTS model. Safe no-op if unavailable."""
         with self._lock:
@@ -658,6 +806,8 @@ class SherpaOfflineTTSEngine:
                 self._tts = None
                 logger.debug("SherpaOfflineTTSEngine: no offline TTS model found (safe no-op)")
                 return False
+
+            self._resolve_speaker_sid(layout)
 
             if self._tts_factory is not None:
                 try:
@@ -699,22 +849,35 @@ class SherpaOfflineTTSEngine:
             self._sample_rate = int(getattr(tts, "sample_rate", _DEFAULT_SAMPLE_RATE) or _DEFAULT_SAMPLE_RATE)
             self._loaded = True
             logger.info(
-                "Loaded SherpaOfflineTTSEngine (%s) from %s (sr=%d)",
+                "Loaded SherpaOfflineTTSEngine (%s) from %s (sr=%d, sid=%d, hindi=%s)",
                 layout.kind,
                 layout.model_dir,
                 self._sample_rate,
+                self.sid,
+                self._is_hindi_active(layout),
             )
             return True
 
     def _build_sherpa_config(self, sherpa_onnx: Any, layout: OfflineTTSModelLayout) -> Any:
         if layout.kind == "kokoro":
-            kokoro_cfg = sherpa_onnx.OfflineTtsKokoroModelConfig(
-                model=str(layout.model_path),
-                voices=str(layout.voices_path or ""),
-                tokens=str(layout.tokens_path),
-                data_dir=str(layout.data_dir or ""),
-                lexicon=str(layout.lexicon_path or ""),
-            )
+            kokoro_kwargs: dict[str, Any] = {
+                "model": str(layout.model_path),
+                "voices": str(layout.voices_path or ""),
+                "tokens": str(layout.tokens_path),
+                "data_dir": str(layout.data_dir or ""),
+                "lexicon": str(layout.lexicon_path or ""),
+            }
+            dict_dir = layout.model_dir / "dict"
+            if dict_dir.is_dir():
+                kokoro_kwargs["dict_dir"] = str(dict_dir)
+            if self._is_hindi_active(layout):
+                kokoro_kwargs["lang"] = "hi"
+            try:
+                kokoro_cfg = sherpa_onnx.OfflineTtsKokoroModelConfig(**kokoro_kwargs)
+            except TypeError:
+                kokoro_kwargs.pop("dict_dir", None)
+                kokoro_kwargs.pop("lang", None)
+                kokoro_cfg = sherpa_onnx.OfflineTtsKokoroModelConfig(**kokoro_kwargs)
             model_cfg = sherpa_onnx.OfflineTtsModelConfig(
                 kokoro=kokoro_cfg,
                 num_threads=self.num_threads,
@@ -740,7 +903,7 @@ class SherpaOfflineTTSEngine:
         cleaned = (text or "").strip()
         if not cleaned:
             return ""
-        if self.transliterate_hinglish and self._layout is not None and self._layout.is_hindi:
+        if self.transliterate_hinglish and self._is_hindi_active():
             return transliterate_hinglish_for_hindi_tts(cleaned)
         return cleaned
 

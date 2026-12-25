@@ -240,6 +240,15 @@ class TTSConfig:
     engine: str = "edge"
     edge_voice: str = "en-IN-NeerjaExpressiveNeural"
     edge_rate: str = "+2%"
+    dynamic_prosody: bool = True
+    sarvam_model: str = "bulbul:v2"
+    sarvam_speaker: str = "anushka"
+    sarvam_language: str = "hi-IN"
+    chatterbox_model: str = "mlx-community/chatterbox-multilingual-4bit"
+    chatterbox_ref_audio: Optional[str] = None
+    chatterbox_lang_code: str = "hi"
+    chatterbox_exaggeration: float = 0.5
+    chatterbox_idle_unload_seconds: float = 120.0
     qwen3_model: str = "mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-4bit"
     qwen3_voice: Optional[str] = None
     qwen3_instruct: str = (
@@ -247,6 +256,7 @@ class TTSConfig:
         "in a clear, relaxed conversational tone."
     )
     qwen3_lang: str = "auto"
+    qwen3_idle_unload_seconds: float = 0.0
     voice: str = "af_heart"
     speed: float = 1.05
     lang: str = "en-us"
@@ -254,6 +264,8 @@ class TTSConfig:
     macos_rate: int = 200
     fallback_to_macos_say: bool = True
     offline_model_dir: Optional[str] = None
+    offline_tts_speaker: Optional[str] = None
+    pty_backchannels: bool = True
 
 
 @dataclass

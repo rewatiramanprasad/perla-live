@@ -169,6 +169,53 @@ _HINGLISH_TTS_RESPELL: dict[str, str] = {
     "doongi": "doongee",
     "dungi": "doongee",
     "hoon": "hoonn",
+    # Everyday Roman-Hinglish vowel & homograph fixes for en-IN neural TTS
+    "maine": "mainay",
+    "kya": "kyaa",
+    "kaise": "kaisay",
+    "kaisa": "kaisaa",
+    "kaisi": "kaisee",
+    "jaise": "jaisay",
+    "yaar": "yaarr",
+    "bhai": "bhaai",
+    "baad": "baaad",
+    "raha": "rahaa",
+    "rahi": "rahee",
+    "hoga": "hogaa",
+    "hogi": "hogee",
+    "honge": "hongay",
+    "karenge": "karengay",
+    "karunga": "karoongaa",
+    "karlo": "kar lo",
+    "chale": "chalay",
+    "jaaye": "jaayay",
+    "jaayega": "jaayegaa",
+    "jaayegi": "jaayegee",
+    "lekin": "laykin",
+    "phirse": "fir say",
+    "baaki": "baakee",
+    "kaafi": "kaafee",
+    "thodi": "thodee",
+    "thode": "thoday",
+    "pata": "pataa",
+    "zaroori": "zarooree",
+    "zaruri": "zarooree",
+    "seedhe": "seedhay",
+    "badhiya": "badhiyaa",
+    "shabaash": "shaabaash",
+    "dikkat": "dikkut",
+    "galti": "galtee",
+    "bhej": "bhayj",
+    "bhejo": "bhayjo",
+    "dekhlo": "dekh lo",
+}
+
+# Additional high-impact en-IN Edge-TTS pronunciation fixes applied by
+# `apply_tts_pronunciation_lexicon()` (kept separate from `_HINGLISH_TTS_RESPELL`
+# only so legacy `normalize_hinglish_for_indian_english_tts()` contracts stay untouched).
+_HINGLISH_SPEECH_EXTRA_RESPELL: dict[str, str] = {
+    "mein": "mayn",
+    "toh": "tohh",
 }
 
 # Dev, CLI, and Perla voice-pipeline pronunciation lexicon (~32 terms; ~90 total with Hinglish map)
@@ -210,13 +257,23 @@ _DEV_CLI_TTS_RESPELL: dict[str, str] = {
     "toml": "tom-ul",
 }
 
-_TTS_LEXICON_ALL: dict[str, str] = {**_HINGLISH_TTS_RESPELL, **_DEV_CLI_TTS_RESPELL}
+_HINGLISH_LEXICON_ALL: dict[str, str] = {
+    **_HINGLISH_TTS_RESPELL,
+    **_HINGLISH_SPEECH_EXTRA_RESPELL,
+}
+_TTS_LEXICON_ALL: dict[str, str] = {**_HINGLISH_LEXICON_ALL, **_DEV_CLI_TTS_RESPELL}
 
 _HINGLISH_UPPERCASE_KEEP: frozenset[str] = frozenset({"HN"})
 
 _HINGLISH_TTS_RE = re.compile(
     r"(?<![\w.-])\b("
     + "|".join(sorted(_HINGLISH_TTS_RESPELL.keys(), key=len, reverse=True))
+    + r")\b(?![\w-]|\.\w)",
+    flags=re.IGNORECASE,
+)
+_HINGLISH_LEXICON_RE = re.compile(
+    r"(?<![\w.-])\b("
+    + "|".join(sorted(_HINGLISH_LEXICON_ALL.keys(), key=len, reverse=True))
     + r")\b(?![\w-]|\.\w)",
     flags=re.IGNORECASE,
 )
@@ -230,6 +287,79 @@ _ABRUPT_DASH_RE = re.compile(r"\s+[—–-]\s+")
 _MID_ELLIPSIS_PAUSE_RE = re.compile(r"\.{3,}(?=\s*\S)")
 _TRAILING_PUNCT_ELLIPSIS_RE = re.compile(r"([!?।])\.{3,}\s*$")
 _TRAILING_ELLIPSIS_RE = re.compile(r"\.{3,}\s*$")
+
+# Context prosody classification helpers (zero-latency deterministic regexes)
+_PROSODY_RATE_RE = re.compile(r"^\s*([+-]?\d+(?:\.\d+)?)\s*%\s*$")
+_PROSODY_PITCH_RE = re.compile(r"^\s*([+-]?\d+(?:\.\d+)?)\s*hz\s*$", flags=re.IGNORECASE)
+_PROSODY_EMPATHY_RE = re.compile(
+    r"\b(?:sorry|maaf|maafi|error|errors|fail|failed|failing|failure|issue|issues|"
+    r"problem|problems|galti|dikkat|warning|warn|broken|crash|crashed|timeout|blocked)\b",
+    flags=re.IGNORECASE,
+)
+_PROSODY_QUESTION_RE = re.compile(
+    r"\?|\b(?:kya|kyaa|kaise|kaisay|kaisa|kaisi|kyun|kyu|kab|kahan|kahaan|kaun|"
+    r"kitna|kitne|kitni|karoon|bataoon)\b",
+    flags=re.IGNORECASE,
+)
+_PROSODY_UPBEAT_RE = re.compile(
+    r"!|\b(?:done|ho\s+gay[ai]|hogay[ai]|passed|awesome|badhiya|badiya|shabaash|"
+    r"shaabaash|ready|complete|completed|congrats|congratulations|perfect)\b",
+    flags=re.IGNORECASE,
+)
+_PROSODY_RATE_MIN = -25
+_PROSODY_RATE_MAX = 35
+_PROSODY_PITCH_MIN = -10
+_PROSODY_PITCH_MAX = 10
+
+
+def _parse_prosody_int(value: str | None, pattern: re.Pattern[str], default: int) -> int:
+    if not isinstance(value, str):
+        return default
+    m = pattern.match(value)
+    if m is None:
+        return default
+    try:
+        return int(round(float(m.group(1))))
+    except (TypeError, ValueError):
+        return default
+
+
+def classify_speech_prosody(
+    text: str,
+    base_rate: str = "+2%",
+    base_pitch: str = "+0Hz",
+) -> tuple[str, str]:
+    """Return context-aware Edge-TTS ``(rate, pitch)`` adjustments with zero latency.
+
+    Mood rules (evaluated in priority order so apologies/errors never sound upbeat):
+    - Empathy / apology / error / warning -> calmer softer delivery (``-4%``, ``-2Hz``).
+    - Question (``?`` or clear Hinglish question cues) -> warm lift (``+2%``, ``+1Hz``).
+    - Upbeat ack / celebration / completion -> brighter delivery (``+4%``, ``+2Hz``).
+    - Neutral -> base ``(rate, pitch)`` unchanged.
+
+    Final values are always clamped to ``[-25%, +35%]`` and ``[-10Hz, +10Hz]``,
+    and malformed base strings gracefully fall back to ``"+2%"`` / ``"+0Hz"``.
+    """
+    rate_val = _parse_prosody_int(base_rate, _PROSODY_RATE_RE, 2)
+    pitch_val = _parse_prosody_int(base_pitch, _PROSODY_PITCH_RE, 0)
+
+    clean = (text or "").strip()
+    rate_delta = 0
+    pitch_delta = 0
+    if clean:
+        if _PROSODY_EMPATHY_RE.search(clean):
+            rate_delta = -4
+            pitch_delta = -2
+        elif _PROSODY_QUESTION_RE.search(clean):
+            rate_delta = 2
+            pitch_delta = 1
+        elif _PROSODY_UPBEAT_RE.search(clean):
+            rate_delta = 4
+            pitch_delta = 2
+
+    final_rate = max(_PROSODY_RATE_MIN, min(_PROSODY_RATE_MAX, rate_val + rate_delta))
+    final_pitch = max(_PROSODY_PITCH_MIN, min(_PROSODY_PITCH_MAX, pitch_val + pitch_delta))
+    return f"{final_rate:+d}%", f"{final_pitch:+d}Hz"
 
 
 def _apply_respell_map(
@@ -283,8 +413,8 @@ def apply_tts_pronunciation_lexicon(
     if include_hinglish:
         out = _apply_respell_map(
             out,
-            _HINGLISH_TTS_RE,
-            _HINGLISH_TTS_RESPELL,
+            _HINGLISH_LEXICON_RE,
+            _HINGLISH_LEXICON_ALL,
             preserve_uppercase=_HINGLISH_UPPERCASE_KEEP,
         )
     if include_dev_terms:

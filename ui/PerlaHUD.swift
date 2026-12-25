@@ -563,9 +563,17 @@ final class InteractiveGlassView: NSVisualEffectView {
         if let existing = trackingArea {
             removeTrackingArea(existing)
         }
+        var options: NSTrackingArea.Options = [.mouseEnteredAndExited, .activeAlways, .inVisibleRect]
+        if let win = window {
+            let winPt = win.convertPoint(fromScreen: NSEvent.mouseLocation)
+            let localPt = convert(winPt, from: nil)
+            if bounds.contains(localPt) {
+                options.insert(.assumeInside)
+            }
+        }
         let area = NSTrackingArea(
             rect: bounds,
-            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            options: options,
             owner: self,
             userInfo: nil
         )
@@ -593,6 +601,25 @@ final class InteractiveGlassView: NSVisualEffectView {
             onDragEnded: { [weak self] in self?.onDragEnded?() },
             onClick: { [weak self] in self?.onClicked?() }
         )
+    }
+}
+
+// MARK: - Non-Draggable Hover Action Bar & Press-Highlighted Mini Buttons
+
+final class NonDraggableActionBarView: NSView {
+    override var mouseDownCanMoveWindow: Bool { false }
+}
+
+final class MiniActionButton: NSButton {
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    override func highlight(_ flag: Bool) {
+        super.highlight(flag)
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(flag ? 0.05 : 0.14)
+        layer?.backgroundColor = NSColor.white.withAlphaComponent(flag ? 0.38 : 0.16).cgColor
+        layer?.borderColor = NSColor.white.withAlphaComponent(flag ? 0.55 : 0.0).cgColor
+        CATransaction.commit()
     }
 }
 
@@ -648,7 +675,7 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var orbView: LivingPearlOrbView!
     private var emojiBadgeBg: NSView!
     private var emojiLabel: NSTextField!
-    private var actionBar: NSView!
+    private var actionBar: NonDraggableActionBarView!
     private var muteBtn: NSButton!
 
     // Pop-out AI Assistant speech bubble (auto-flips LEFT or RIGHT of the Circle Orb)
@@ -1033,12 +1060,12 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         glassView.addSubview(orbView)
 
-        actionBar = NSView(frame: NSRect(x: 10, y: (orbDiameter - 30) / 2, width: 124, height: 30))
+        actionBar = NonDraggableActionBarView(frame: NSRect(x: 10, y: (orbDiameter - 30) / 2, width: 124, height: 30))
         actionBar.isHidden = true
         let talkBtn = makeMiniButton(symbol: "mic.fill", tip: "Talk Now (⌥Space)", action: #selector(onMenuPushToTalk), x: 0)
-        muteBtn = makeMiniButton(symbol: "speaker.slash.fill", tip: "Mute / Unmute (⌥⇧M)", action: #selector(onMenuToggleMute), x: 31)
-        let stopBtn = makeMiniButton(symbol: "stop.fill", tip: "Stop (⌥⇧S)", action: #selector(onMenuStopNow), x: 62)
-        let screenBtn = makeMiniButton(symbol: "camera.viewfinder", tip: "Look at Screen", action: #selector(onMenuCaptureScreen), x: 93)
+        muteBtn = makeMiniButton(symbol: "speaker.slash.fill", tip: "Mute / Unmute (⌥⇧M)", action: #selector(onMenuToggleMute), x: 32)
+        let stopBtn = makeMiniButton(symbol: "stop.fill", tip: "Stop (⌥⇧S)", action: #selector(onMenuStopNow), x: 64)
+        let screenBtn = makeMiniButton(symbol: "camera.viewfinder", tip: "Look at Screen", action: #selector(onMenuCaptureScreen), x: 96)
         actionBar.addSubview(talkBtn)
         actionBar.addSubview(muteBtn)
         actionBar.addSubview(stopBtn)
@@ -1090,12 +1117,15 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func makeMiniButton(symbol: String, tip: String, action: Selector, x: CGFloat) -> NSButton {
-        let btn = NSButton(frame: NSRect(x: x, y: 2, width: 26, height: 26))
+        let btn = MiniActionButton(frame: NSRect(x: x, y: 1, width: 28, height: 28))
         btn.isBordered = false
+        btn.setButtonType(.momentaryPushIn)
         btn.bezelStyle = .inline
         btn.wantsLayer = true
         btn.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.16).cgColor
-        btn.layer?.cornerRadius = 13
+        btn.layer?.borderWidth = 1.0
+        btn.layer?.borderColor = NSColor.clear.cgColor
+        btn.layer?.cornerRadius = 14
         btn.toolTip = tip
         btn.target = self
         btn.action = action
@@ -1116,6 +1146,42 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    private func isCursorInsideGlassView(tolerance: CGFloat = 6.0) -> Bool {
+        let rectInWindow = glassView.convert(glassView.bounds, to: nil)
+        let screenRect = panel.convertToScreen(rectInWindow).insetBy(dx: -tolerance, dy: -tolerance)
+        return screenRect.contains(NSEvent.mouseLocation)
+    }
+
+    private func collapseOrbHoverImmediately() {
+        hoverExitWork?.cancel()
+        hoverExitWork = nil
+        if isOrbHovered {
+            isOrbHovered = false
+            refreshLayout(animated: true)
+        }
+    }
+
+    private func scheduleHoverExitCheck(remainingGraceChecks: Int = 8) {
+        hoverExitWork?.cancel()
+        hoverExitWork = nil
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            self.hoverExitWork = nil
+            guard self.isOrbHovered else { return }
+            if self.isCursorInsideGlassView(tolerance: 0.0) {
+                return
+            }
+            if remainingGraceChecks > 0 && self.isCursorInsideGlassView(tolerance: 6.0) {
+                self.scheduleHoverExitCheck(remainingGraceChecks: remainingGraceChecks - 1)
+                return
+            }
+            self.isOrbHovered = false
+            self.refreshLayout(animated: true)
+        }
+        hoverExitWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
+    }
+
     private func handleOrbHover(_ hovered: Bool) {
         hoverExitWork?.cancel()
         hoverExitWork = nil
@@ -1125,13 +1191,7 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 refreshLayout(animated: true)
             }
         } else {
-            let work = DispatchWorkItem { [weak self] in
-                guard let self = self else { return }
-                self.isOrbHovered = false
-                self.refreshLayout(animated: true)
-            }
-            hoverExitWork = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
+            scheduleHoverExitCheck()
         }
     }
 
@@ -1603,11 +1663,31 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    @objc private func onMenuToggleMute() { emitAction("toggle_mute") }
-    @objc private func onMenuPushToTalk() { emitAction("push_to_talk") }
-    @objc private func onMenuDictateToggle() { emitAction("dictate_toggle") }
-    @objc private func onMenuStopNow() { emitAction("stop_now") }
-    @objc private func onMenuCaptureScreen() { emitAction("capture_screen") }
+    @objc private func onMenuToggleMute() {
+        collapseOrbHoverImmediately()
+        emitAction("toggle_mute")
+    }
+
+    @objc private func onMenuPushToTalk() {
+        collapseOrbHoverImmediately()
+        emitAction("push_to_talk")
+    }
+
+    @objc private func onMenuDictateToggle() {
+        collapseOrbHoverImmediately()
+        emitAction("dictate_toggle")
+    }
+
+    @objc private func onMenuStopNow() {
+        collapseOrbHoverImmediately()
+        emitAction("stop_now")
+    }
+
+    @objc private func onMenuCaptureScreen() {
+        collapseOrbHoverImmediately()
+        emitAction("capture_screen")
+    }
+
     @objc private func onMenuToggleDryRun() { emitAction("toggle_dry_run") }
 
     @objc private func onMenuToggleCaptions() {
@@ -1679,7 +1759,7 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func isActiveBubbleState() -> Bool {
-        if currentState == "speaking" || currentState == "processing" {
+        if currentState == "speaking" || currentState == "processing" || currentState == "screen" {
             return true
         }
         return (currentState == "listening" || currentState == "dictating") && isLiveListeningTranscript(bubbleBodyLabel.stringValue)
@@ -1842,6 +1922,16 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             bubbleBodyLabel.stringValue = sub
             bubbleWaveView.configure(mode: .dots, color: primary)
             bubbleActive = true
+        } else if state == "screen" && !sub.isEmpty {
+            bubbleHideWork?.cancel()
+            let titleText = (u.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            lastHeaderText = titleText.isEmpty ? "Perla · Screen" : titleText
+            bubbleHeaderLabel.stringValue = lastHeaderText
+            bubbleHeaderLabel.textColor = primary
+            bubbleView.layer?.borderColor = primary.withAlphaComponent(isBubbleHovered ? 0.88 : 0.55).cgColor
+            bubbleBodyLabel.stringValue = sub
+            bubbleWaveView.configure(mode: .dots, color: primary)
+            bubbleActive = true
         } else if (state == "action" || state == "error") && !sub.isEmpty {
             lastHeaderText = u.title ?? "Perla"
             bubbleHeaderLabel.stringValue = lastHeaderText
@@ -1851,7 +1941,7 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             bubbleWaveView.configure(mode: .hidden, color: primary)
             bubbleActive = true
             scheduleBubbleAutoTuck(after: 2.8)
-        } else if (prevState == "speaking" || prevState == "processing" || prevState == "listening" || prevState == "dictating") && bubbleActive {
+        } else if (prevState == "speaking" || prevState == "processing" || prevState == "screen" || prevState == "listening" || prevState == "dictating") && bubbleActive {
             bubbleWaveView.configure(mode: .hidden, color: primary)
             scheduleBubbleAutoTuck(after: (prevState == "listening" || prevState == "dictating") ? 0.9 : 2.5)
         } else if state == "muted" {
