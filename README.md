@@ -32,8 +32,9 @@ Run Perla with its built-in **Standalone Streaming Brain** (free tiers on Groq, 
 
 | Category | What You Get Out of the Box |
 |---|---|
-| **Hands-Free Voice & Wake Engine** | Hardware AEC (`VoiceProcessingIO`), ~2 ms adaptive barge-in, Silero VAD, zero-training `sherpa-onnx` KWS + hybrid speech wake fallback (Indian-English/Hinglish tuned), macOS 26 `SpeechAnalyzer` + MLX / Faster-Whisper STT, Acoustic Smart Turn, zero-disk Edge Neural TTS + offline Qwen3/Kokoro/macOS `say`, and mute-releases-mic privacy (`0%` CPU, orange mic dot OFF). |
-| **Live PTY & Standalone AI Brains** | Wrap live interactive **`agy`** or **`claude`** TUI (with scoped Claude Code session watching), run the built-in **Standalone Streaming Brain** (`auto` failover across Groq, Gemini, NVIDIA NIM, Apple `FoundationModels`, and local Ollama), or use **Zero-LLM Local-Only Mode**. |
+| **Hands-Free Voice & Wake Engine (Waves 1–3)** | Hardware AEC (`VoiceProcessingIO`), ~2 ms adaptive barge-in, Silero VAD, zero-training `sherpa-onnx` KWS + hybrid speech wake fallback (Indian-English/Hinglish tuned), macOS 26 `SpeechAnalyzer` + MLX / Faster-Whisper STT, Acoustic Smart Turn, dynamic Hinglish prosody (question/empathy/upbeat) + 40 Roman-Hindi pronunciation fixes, gapless audio DSP (trailing-silence trim, 9ms cosine edge fades/crossfade, punctuation-aware pauses), 12 intent-bucketed normalized backchannels (also active on live `agy`/`claude` PTY turns), zero-disk Edge Neural TTS, offline **Chatterbox Multilingual MLX** (10s `~/.perla/voice_ref.wav` voice clone + idle auto-unload), incremental streaming **Qwen3-TTS** + auto-reload, **Kokoro Multi-Lang Hindi** (`hf_alpha`/`hf_beta`), optional **Sarvam AI Bulbul** (`SARVAM_API_KEY` with instant silent failover to Edge-TTS), and mute-releases-mic privacy (`0%` CPU, orange mic dot OFF). |
+| **Perla Voice-First Orchestrator (Phase 1 & 2)** | Non-blocking `WorkerPool` (max 4 concurrent workers, per-repo write-lock serialization, process-tree cancellation), smart `OrchestratorRouter` (direct fast chat vs background worker delegation via `"background mein karo"` or multi-step coding/research tasks), voice & Telegram commands (`"workers status"`, `"running tasks"`, `"cancel task 1"`, `"sab tasks cancel karo"`, `"task 1 ka result batao"`, `/workers` — personal todos `"my tasks"` untouched), Brain tools (`delegate_task`, `list_worker_tasks`, `cancel_worker_task`), and Dashboard **Live Workers** panel (`/api/workers*`, SSE `workers_active`, CSRF-locked Cancel/Cancel-All). |
+| **Live PTY & Standalone AI Brains** | Wrap live interactive **`agy`** or **`claude`** TUI (with scoped Claude Code session watching), run the built-in **Standalone Streaming Brain** (`auto` failover across Groq, Gemini, NVIDIA NIM, Apple `FoundationModels`, and local Ollama), or use **Zero-LLM Local-Only Mode** — plain `perla-live` auto-enables both Dashboard and Telegram Bridge when credentials exist. |
 | **Perla Flow Dictation** | Global push-to-dictate (**`⌥D`** on macOS / **`Alt+Shift+D`** on Windows) into any focused app with app-aware formatting (Slack, Email, IDE, Terminal), personal dictionary, fail-closed password/secure-field refusal, atomic clipboard preservation, and `"undo dictation"`. |
 | **Perla Anywhere 2.0 (Telegram)** | Private zero-port Telegram phone bridge routing live turns into **both `agy` and `claude` PTYs** (zero laptop TTS leak), interactive inline buttons (`Approve`/`Deny` HITL, `/mission`, `/capture`), phone photo vision/OCR, document Q&A, fail-closed laptop-to-phone file delivery, and multi-session watcher/router. |
 | **Senior SWE Mentor Engine** | Pure-Python **FSRS-6** spaced repetition (`~/.perla/mentor.db`) over an 8-pillar, 44-concept 5-YoE Skill DAG with sticky Hinglish memory tricks, Voice Study/Drill modes, Telegram `/quiz`, `/radar` & `/roast`, clipboard **Code Review Roast** (`"code roast karo"`), Obsidian vault sync, work-friction bridge, and offline **8-Pillar Visual Weakness Radar** in the Dashboard. |
@@ -48,10 +49,11 @@ Run Perla with its built-in **Standalone Streaming Brain** (free tiers on Groq, 
 ## Highlights
 
 - **Cross-Platform Native Performance (macOS Apple Silicon + Windows 10/11)** — ~0.3%–1% idle CPU and ~135 MB resident RAM on Apple Silicon (`mlx-whisper` + compiled Swift helpers). On Windows 10/11, Perla automatically uses **Faster-Whisper** (CUDA `float16` or CPU `int8`), **Windows ConPTY (`pywinpty`)**, **Windows UIA** active browser URL extraction, zero-dependency Win32 global hotkeys (`Ctrl+Shift+Space` / `Ctrl+Shift+M`), and a low-CPU Tkinter Living Pearl HUD with optional `pystray` system-tray integration.
-- **Living Pearl Orb HUD & Smart Menu Bar** — Compiled Cocoa/Carbon/QuartzCore floating orb (`ui/perla-hud`, ~0% idle CPU) with real-time syllable ripples, auto-flipping glass reply bubble (live streaming captions, 4-bar voice waveform / thinking dots, click-to-copy, hover pause), magnetic edge snapping across restarts, Pearl/Midnight/Aurora themes, contextual emoji badges, hover mini-buttons, and global **`⌥Space`** / **`⌥⇧M`** / **`⌥⇧S`** hotkeys.
+- **Living Pearl Orb HUD & Smart Menu Bar** — Compiled Cocoa/Carbon/QuartzCore floating orb (`ui/perla-hud`, ~0% idle CPU) with real-time syllable ripples, auto-flipping glass reply bubble (live streaming captions, 4-bar voice waveform / thinking dots, click-to-copy, hover pause), magnetic edge snapping across restarts, Pearl/Midnight/Aurora themes, contextual emoji badges, responsive hover mini-buttons (**Mic**, **Mute**, **Stop** cancelling >20s PTY turns without re-arming mic, **Screenshot** with screen bubble), and global **`⌥Space`** / **`⌥⇧M`** / **`⌥⇧S`** hotkeys.
 - **Hardware AEC, Adaptive Barge-In, Zero-Training KWS, Voiceprint Lock & Smart Turn** — Uses native macOS CoreAudio `VoiceProcessingIO` (`ui/perla-aec`, automatic PortAudio fallback) + adaptive speaker echo calibration so you can interrupt Perla mid-sentence in ~2 ms on earbuds or speakers. Two-stage RMS + **Silero ONNX VAD** (~5 MB RAM), **zero-training `sherpa-onnx` custom KWS** via plain-text `~/.perla/keywords.txt` (`wake`/`sleep`/`stop`, with `openWakeWord` and Silero/Whisper fallback saving ~480 MB RAM), optional **Owner Voiceprint Lock** (3D-Speaker CAM++ ONNX + offline DSP MFCC/pitch fallback so TV/YouTube/roommates don't hijack Perla), **Acoustic Semantic Smart Turn** (`pipecat-ai/smart-turn` INT8 ONNX + zero-dep Hinglish/English prosody fallback), macOS 26 **`SpeechAnalyzer`** live captions (`ui/perla-stt`) with smart hybrid routing to MLX Whisper (`large-v3-turbo`), Bluetooth A2DP-safe `prefer_builtin_mic`, and optional `stt.idle_unload_seconds`.
 - **Mute/Unmute Privacy & Auto-Healing Capture** — Muting releases the hardware microphone completely (`0%` capture CPU, macOS orange mic dot **OFF**); unmuting or pressing Push-to-Talk restarts a fresh capture stream and resets VAD/KWS state cleanly, backed by a 5-second capture stall auto-heal watchdog.
-- **Standalone Streaming Brain + Zero-Disk TTS** — Pure-stdlib SSE streaming straight into an incremental `ClauseSplitter` -> **zero-disk streaming Edge Neural TTS** (`en-IN-NeerjaExpressiveNeural` + automatic Devanagari `hi-IN-SwaraNeural`) -> `sounddevice.OutputStream`, with instant 0 ms cached Roman-Hinglish backchannels (`"Ek second..."`, `"Hmm, dekh rahi hoon..."`). Also supports 100% offline **Qwen3-TTS MLX**, **Kokoro ONNX**, and macOS `say`.
+- **Standalone Streaming Brain + Voice Upgrade (Waves 1–3) Multi-Engine TTS** — Pure-stdlib SSE streaming straight into an incremental `ClauseSplitter` -> dynamic context prosody (question/empathy/upbeat) & 40 Roman-Hindi pronunciation fixes -> **zero-disk streaming Edge Neural TTS** (`en-IN-NeerjaExpressiveNeural` + automatic Devanagari `hi-IN-SwaraNeural`) with gapless audio DSP (trailing-silence trim, 9ms cosine edge fades/crossfade, punctuation-aware pauses) and 12 instant 0 ms intent-bucketed normalized backchannels (also active on live `agy`/`claude` PTY turns). Also supports 100% free offline **Chatterbox Multilingual MLX** (`tts.engine: "chatterbox"` + 10s `~/.perla/voice_ref.wav` voice clone + idle auto-unload), incremental streaming **Qwen3-TTS MLX** + auto-reload, **Kokoro Multi-Lang Hindi** (`hf_alpha`/`hf_beta`), optional **Sarvam AI Bulbul** (`SARVAM_API_KEY` with instant silent failover to Edge-TTS), and macOS `say`.
+- **Perla Voice-First Orchestrator (Phase 1 & 2)** — Non-blocking `WorkerPool` (max 4 concurrent background workers, per-repo write-lock serialization, full process-tree cancellation) paired with a smart `OrchestratorRouter` that keeps quick queries direct while delegating `"background mein karo"` or multi-step coding/research requests cleanly, managed via voice/Telegram commands (`/workers`, `"workers status"`, `"cancel task 1"`), Brain tools, and the Dashboard **Live Workers** panel.
 - **True Live PTY Mode (`agy` / `claude`) + Headless Mode (`--headless`)** — Talk hands-free or type normally inside live `agy` or `claude` (with native Claude Code `~/.claude/projects/**/*.jsonl` watcher), or run headless as a menu-bar/tray assistant with opt-in login autostart.
 - **Local Pearl Visual Control Center & "Second Brain" Folder RAG** — Zero-dependency localhost-only Pearl UI (`perla-dashboard` / `perla-live --dashboard` on `http://127.0.0.1:7788`, CSRF/Host/Origin-guarded, write-only `0600` secrets, dark/light themes) plus incremental **Local Second-Brain Folder RAG** (SQLite WAL + FTS5 + bilingual Hinglish↔English RRF search with exact file/section citations across PDF, PPTX, XLSX, CSV, Markdown & code, strict symlink root-containment, and secret exclusion).
 - **Everyday Superpowers, 100% Private & Free-Tier Ready** — Hybrid Hinglish-English semantic memory (`USER.md` + `MEMORY.md` + RRF), ~1 ms local OS/media/tiling/routines, restart-safe alarms & todos (`~/.perla/tasks_state.json`), YouTube/webpage/local document Q&A, privacy-guarded multimodal vision, zero-OAuth Google Calendar `.ics` sync + MCP tool servers, respectful proactive companion, consent-first local meeting copilot, zero-port single-user Telegram phone bridge, voice self-diagnostics, and async write-only auto-cleaning logs.
@@ -74,7 +76,7 @@ Run Perla with its built-in **Standalone Streaming Brain** (free tiers on Groq, 
 
 Perla installs six global CLI commands (`perla-live`, `perla`, `perla-setup`, `perla-doctor`, `perla-bridge`, `perla-dashboard`) on your `PATH`, so you can run **`perla-live` from ANY directory** on macOS, Linux, or Windows without manually activating `.venv`.
 
-After `./install.sh` (or `.\install.ps1` / `perla-setup`) asks your preferred AI backend (**`agy`** or **`claude`**, or `auto`), **all Perla features are ON by default** (HUD, Memory, Proactive Companion, Meetings, Second-Brain RAG, Dictation, Senior SWE Mentor, Local Visual Control Center Dashboard, plus Telegram Bridge automatically when Telegram credentials are present in `~/.perla/secrets.env`). Simply run **`perla-live`** from any folder to launch everything!
+After `./install.sh` (or `.\install.ps1` / `perla-setup`) asks your preferred AI backend (**`agy`** or **`claude`**, or `auto`), **all Perla features are ON by default** (HUD, Memory, Proactive Companion, Meetings, Second-Brain RAG, Dictation, Senior SWE Mentor, Voice-First Orchestrator, plus **plain `perla-live` zero-flag auto-enable** for **BOTH** the Local Visual Control Center Dashboard on `http://127.0.0.1:7788` **AND** the Telegram Bridge whenever `TELEGRAM_BOT_TOKEN` + `TELEGRAM_ALLOWED_CHAT_ID` exist in `~/.perla/secrets.env` — opt out anytime with `--no-dashboard` / `--no-telegram-bridge`). Simply run **`perla-live`** from any folder to launch everything!
 
 #### macOS (Apple Silicon) & Linux
 
@@ -228,6 +230,8 @@ Perla installs six CLI entrypoints (`perla`, `perla-setup`, `perla-live`, `perla
 
 ```bash
 # Launch with ALL features ON by default using your configured backend (agy / claude)
+# Zero-flag auto-enable: starts BOTH localhost Dashboard (127.0.0.1:7788) AND Telegram Bridge
+# automatically whenever TELEGRAM_BOT_TOKEN + TELEGRAM_ALLOWED_CHAT_ID exist in ~/.perla/secrets.env
 perla-live
 
 # Live Interactive PTY Wrapper (explicit backend override)
@@ -242,11 +246,11 @@ perla-live --backend groq       # or: gemini | nvidia | ollama | apple-fm | open
 perla-live --headless
 perla-live --headless --backend auto
 
-# Local Pearl Control Center Dashboard (ON by default) & Telegram phone bridge overrides
-perla-live --no-dashboard            # Disable localhost dashboard for a one-off run
+# Local Pearl Control Center Dashboard & Telegram phone bridge overrides (both auto-enabled on plain `perla-live`)
+perla-live --no-dashboard            # Opt out of localhost dashboard (127.0.0.1:7788) for a one-off run
 perla-live --dashboard               # Explicitly enable localhost dashboard (127.0.0.1:7788)
+perla-live --no-telegram-bridge      # Opt out of Telegram phone bridge even when secrets exist in ~/.perla/secrets.env
 perla-live --telegram-bridge         # Explicitly enable Telegram phone bridge
-perla-live --no-telegram-bridge      # Disable Telegram phone bridge for a one-off run
 
 # HUD position, disable HUD, or custom config path
 perla-live --position bottom-right   # top-right | right-center | bottom-right | top-left | left-center | bottom-left
@@ -417,7 +421,7 @@ Say `"diagnostics chalao"`, `"audio check karo"`, or `"run diagnostics"` anytime
 - **Zero-Dependency Localhost-Only Pearl UI (`http://127.0.0.1:7788`)**: Launch standalone via `perla-dashboard --open`, alongside voice via `perla-live --dashboard`, or by voice (`"dashboard kholo"` / `"open dashboard"`).
 - **Hardened Loopback Security**: Strictly binds to `127.0.0.1` (never `0.0.0.0`), validates `Host` and `Origin` headers on every request, requires a per-process `X-Perla-CSRF` header on all mutations, enforces path-traversal rejection on meeting reads, blocks secrets in memory edits, and keeps `~/.perla/secrets.env` (`0600`) **strictly write-only** (HTTP GET returns only `Configured` / `Not set` — raw secret values are never exposed).
 - **All-in-One Control Tabs (Dark / Light Pearl Theme)**:
-  - **Overview & Health** — Live SSE heartbeat, subsystem status, latency summary, and inline **Second Brain** offline search & one-click re-index.
+  - **Overview & Health** — Live SSE heartbeat (`workers_active` + subsystem status), latency summary, **Live Workers** panel (`/api/workers*`, CSRF-locked **Cancel** & **Cancel All**), and inline **Second Brain** offline search & one-click re-index.
   - **Personal Memory** — View, search, and edit `USER.md` & `MEMORY.md` with secret refusal guard.
   - **Reminders & Todos** — Full CRUD over persistent `~/.perla/tasks_state.json`.
   - **MCP & Write-Locks** — One-click `google` / `mac` preset templates and server enable/disable toggles.
@@ -462,6 +466,30 @@ Say `"diagnostics chalao"`, `"audio check karo"`, or `"run diagnostics"` anytime
 
 - **Distraction Nudges & Daily Focus Score (`focus_guardian.enabled: true`)**: Monitors the frontmost app and active browser tab (never penalized by background tabs) against configurable distracting sites (`youtube`, `instagram`, `netflix`, `reddit`, `x.com`, etc. with word-boundary matching so work domains like `dropbox.com` or `linux.com` are never falsely flagged).
 - **Respectful Gates & Live Hot-Reload**: Respects active calls (Zoom/Meet/Teams), DND/Focus Assist, mute (zero phantom nudge counting), and `follow_up=False` (never opens the mic over video audio). Ask `"focus score"` or `"aaj ka focus"` anytime (`~/.perla/focus_stats.json`, `0600`).
+
+### 18. Voice Upgrade (Waves 1–3) & Multi-Engine Neural TTS
+
+- **Dynamic Hinglish Prosody & Pronunciation**: Context-aware prosody (`question` / `empathy` / `upbeat`) plus 40 curated Roman-Hindi pronunciation fixes so Hinglish replies sound natural instead of flat or robotic.
+- **Gapless Audio DSP**: Real-time trailing-silence trimming, 9 ms cosine edge fades and chunk crossfading, and punctuation-aware inter-clause pauses eliminate audible clicks and choppy gaps between streaming TTS chunks.
+- **12 Intent-Bucketed Normalized Backchannels**: Zero-latency loudness-normalized Hinglish backchannels grouped across 12 conversational intents — now also active during live **`agy`** and **`claude`** PTY turns while your agent thinks.
+- **Offline & Cloud Neural Voice Engines**:
+  - **Chatterbox Multilingual MLX (`tts.engine: "chatterbox"`)**: 100% free offline Apple Silicon multilingual neural TTS supporting 10-second zero-shot voice cloning via `~/.perla/voice_ref.wav` and automatic idle model unloading to reclaim unified memory.
+  - **Incremental Streaming Qwen3-TTS (`tts.engine: "qwen3"`)**: Low-TTFA incremental sentence streaming on Apple Silicon MLX with automatic model reload after idle unload.
+  - **Kokoro Multi-Lang Hindi (`tts.engine: "kokoro"`)**: Lightweight offline ONNX voices including Hindi presets `hf_alpha` and `hf_beta`.
+  - **Sarvam AI Bulbul (`tts.engine: "sarvam"`, optional)**: High-naturalness Indian voice synthesis via `SARVAM_API_KEY` in `~/.perla/secrets.env`, with instant silent failover to Edge-TTS if rate-limited or offline.
+
+### 19. Perla Voice-First Orchestrator (Phase 1 & 2)
+
+- **Non-Blocking `WorkerPool`**: Runs up to **4 concurrent background workers** (`perla/orchestrator/pool.py`) while keeping voice chat responsive, enforcing per-repo write-lock serialization so parallel edits never collide in the same repository, and performing full process-tree cancellation on abort.
+- **Smart `OrchestratorRouter`**: Automatically routes quick conversational questions directly for minimal latency while delegating explicit background requests (`"background mein karo"`) or multi-step coding/research tasks to background workers (`perla/orchestrator/router.py`).
+- **Voice, Telegram, Brain & Dashboard Control**:
+  - Manage workers hands-free or from Telegram: `"workers status"`, `"running tasks"`, `"cancel task 1"`, `"sab tasks cancel karo"`, `"task 1 ka result batao"`, and `/workers` — while keeping personal todo commands (`"my tasks"` / `"mere tasks batao"`) completely untouched.
+  - Standalone Brain exposes built-in `delegate_task`, `list_worker_tasks`, and `cancel_worker_task` tools.
+  - Monitor and stop workers live in the Dashboard **Live Workers** panel (`/api/workers*`, SSE `workers_active` badge, CSRF-locked **Cancel** and **Cancel All**).
+
+### 20. HUD Hover Mini-Buttons & Instant Stop
+
+- **Responsive Orb Controls**: Hovering the Living Pearl Orb HUD reveals quick-action mini-buttons for **Mic** (Push-to-Talk), **Mute** (releases hardware mic cleanly), **Stop** (cleanly cancels long >20s `agy`/`claude` PTY turns and stops playback **without** re-arming the mic), and **Screenshot** (captures active window with the visual screen bubble).
 
 ---
 
@@ -548,6 +576,15 @@ Say `"diagnostics chalao"`, `"audio check karo"`, or `"run diagnostics"` anytime
 | `"Session status"` / `"Session 2 ka last status batao"` / `"Summarize session 2"` | Bounded tail summary of the watched or specified session (secrets redacted) |
 | `"Unwatch session"` / `"Stop watching session"` / `"Session watch band karo"` | Stop watching the active session cleanly |
 | `"Session 2 ko bolo ..."` / `"Watched session ko bolo ..."` / `"Ask session 2 ..."` | Route prompt to live `agy` PTY, headless `agy --conversation`, or `claude --resume` (`Remote SafetyGate` enforced on Telegram) |
+
+### Perla Voice-First Orchestrator (Background Workers, Voice + Telegram)
+
+| Say / Telegram Message (English or Hinglish) | Action |
+|---|---|
+| `"Background mein karo ..."` / *(multi-step coding or research task)* | Delegate task to non-blocking `WorkerPool` (up to 4 concurrent workers, per-repo write locks) while voice chat stays free |
+| `"Workers status"` / `"Running tasks"` / `/workers` | Report active & recently completed background workers *(personal todos `"my tasks"` remain untouched)* |
+| `"Task 1 ka result batao"` | Read back the summary/output of completed worker task #1 |
+| `"Cancel task 1"` / `"Sab tasks cancel karo"` | Process-tree cancel a specific worker or all active background workers (also available via CSRF-locked Dashboard **Live Workers**) |
 
 ---
 
@@ -671,12 +708,21 @@ perla-live/
 │   │   ├── whisper_mlx.py            # Apple Silicon MLX Whisper + dual-model cache + idle unload
 │   │   └── faster_whisper_engine.py  # Windows/Linux Faster-Whisper + Hinglish filter + idle unload
 │   ├── tts/
-│   │   ├── edge_tts_engine.py        # Free Microsoft Edge Neural TTS (persistent loop + zero-disk stream)
-│   │   ├── backchannels.py           # Instant 0 ms cached Roman-Hinglish backchannels + BackchannelTimer
-│   │   ├── qwen3_tts.py              # Offline Apple Silicon MLX Qwen3-TTS (VoiceDesign / CustomVoice)
-│   │   ├── kokoro_tts.py             # Offline Kokoro ONNX TTS
+│   │   ├── edge_tts_engine.py        # Free Microsoft Edge Neural TTS (dynamic prosody + gapless DSP + zero-disk stream)
+│   │   ├── backchannels.py           # 12 intent-bucketed loudness-normalized backchannels (also active on live PTY turns)
+│   │   ├── chatterbox_tts.py         # 100% free offline Chatterbox Multilingual MLX (10s voice_ref.wav clone + idle unload)
+│   │   ├── qwen3_tts.py              # Offline Apple Silicon MLX Qwen3-TTS (incremental streaming + auto-reload)
+│   │   ├── kokoro_tts.py             # Offline Kokoro ONNX TTS (incl. Multi-Lang Hindi `hf_alpha`/`hf_beta`)
+│   │   ├── sarvam_tts.py             # Optional Sarvam AI Bulbul TTS (`SARVAM_API_KEY`, silent failover to Edge-TTS)
+│   │   ├── sherpa_tts.py             # Offline sherpa-onnx TTS wrapper & Kokoro Multi-Lang Hindi integration
 │   │   ├── macos_fallback.py         # Built-in macOS `say` fallback
-│   │   └── text_cleaner.py           # Markdown/code stripper & sentence splitter for pipelined TTS
+│   │   └── text_cleaner.py           # Markdown/code stripper, 40 Roman-Hindi pronunciation fixes & sentence splitter
+│   ├── orchestrator/
+│   │   ├── models.py                 # WorkerTask state, status enums & bounded result models
+│   │   ├── pool.py                   # Non-blocking WorkerPool (max 4 workers, per-repo write-locks, process-tree cancel)
+│   │   ├── router.py                 # Smart OrchestratorRouter (direct chat vs background worker delegation)
+│   │   ├── commands.py               # Voice & Telegram worker command parser (`workers status`, `cancel task`, `/workers`)
+│   │   └── notifier.py               # Non-intrusive worker completion/failure HUD, TTS & Telegram notifier
 │   ├── brain/
 │   │   ├── providers.py              # Groq/Gemini/NVIDIA/Ollama/OpenAI-compat registry + secrets.env loader
 │   │   ├── streaming_client.py       # Pure-stdlib OpenAI-compatible SSE client with barge-in cancel
@@ -749,7 +795,7 @@ perla-live/
 │       ├── screen.py                 # Screen awareness trigger detection & silent capture
 │       └── subprocess_utils.py       # Cross-platform subprocess pipe cleanup, zombie reaping & Windows no-window helpers
 ├── assets/                           # Synthesized cue WAV sounds (ding, send, error)
-└── tests/                            # 980+ unit/UI/contract/Windows-parity/Swift-UI + 3 live E2E pytest suites
+└── tests/                            # 1,180+ unit/UI/contract/Windows-parity/Swift-UI + 3 live E2E pytest suites
 ```
 
 ---
@@ -762,7 +808,8 @@ All runtime settings live in [`config.yaml`](config.yaml) and **hot-reload autom
 
 | Path | Purpose |
 |---|---|
-| `~/.perla/secrets.env` | Private API keys, `GOOGLE_CALENDAR_ICS_URL`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALLOWED_CHAT_ID` (`chmod 600`, write-only via Dashboard) |
+| `~/.perla/secrets.env` | Private API keys (`GROQ_API_KEY`, `GEMINI_API_KEY`, `NVIDIA_API_KEY`, `SARVAM_API_KEY`), `GOOGLE_CALENDAR_ICS_URL`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALLOWED_CHAT_ID` (`chmod 600`, write-only via Dashboard) |
+| `~/.perla/voice_ref.wav` | Optional 10-second reference clip for offline Chatterbox Multilingual MLX voice cloning |
 | `~/.perla/keywords.txt` | Plain-text zero-training `sherpa-onnx` KWS keywords (`wake` / `sleep` / `stop`) |
 | `~/.perla/voiceprints/` | Multi-user local Voiceprint Lock profiles (`<name>.npy`, `<name>_anchor.npy`, `.json`, `chmod 600`) |
 | `~/.perla/mentor.db` | Senior SWE Mentor FSRS-6 spaced repetition, mastery Elo & weak-point SQLite WAL database (`chmod 600`) |
@@ -790,7 +837,7 @@ All runtime settings live in [`config.yaml`](config.yaml) and **hot-reload autom
 | `PERLA_BRAIN_MODEL` | `brain.model` |
 | `PERLA_STT_ENGINE` | `stt.engine` (`hybrid` / `apple` / `whisper`) |
 | `PERLA_STT_MODEL` | `stt.model` |
-| `PERLA_TTS_ENGINE` | `tts.engine` (`edge` / `qwen3` / `kokoro` / `macos`) |
+| `PERLA_TTS_ENGINE` | `tts.engine` (`edge` / `chatterbox` / `qwen3` / `kokoro` / `sarvam` / `macos`) |
 | `PERLA_TTS_VOICE` | `tts.edge_voice` / `tts.voice` |
 | `PERLA_WAKE_PHRASE` | `wake.phrase` |
 | `PERLA_LOG_LEVEL` | `logging.level` |
@@ -801,10 +848,10 @@ All runtime settings live in [`config.yaml`](config.yaml) and **hot-reload autom
 
 ## Testing & Verification
 
-Perla includes a comprehensive **980+ unit/UI + 3 live E2E** regression suite (covering V2–V4 waves, Senior SWE Mentor Phases 1–3, multi-user voiceprint, Focus Guardian, Claude live Telegram routing, mute/unmute recovery, QA hardening, cross-platform Windows parity, CI/CD contracts & compiled Swift UI smoke tests), **`19/19` `perla-doctor`** readiness checks, and `ruff` linting:
+Perla includes a comprehensive **1,180+ unit/UI + 3 live E2E** regression suite (covering V2–V4 waves, Voice Upgrade Waves 1–3, HUD mini-buttons, Perla Voice-First Orchestrator Phases 1 & 2, Senior SWE Mentor Phases 1–3, multi-user voiceprint, Focus Guardian, Claude live Telegram routing, mute/unmute recovery, QA hardening, cross-platform Windows parity, CI/CD contracts & compiled Swift UI smoke tests), **`19/19` `perla-doctor`** readiness checks, and `ruff` linting:
 
 ```bash
-# Fast full regression guard (980+ unit/UI tests + config contracts + compiled Swift HUD smoke + ruff lint)
+# Fast full regression guard (1,180+ unit/UI tests + config contracts + compiled Swift HUD smoke + ruff lint)
 ./scripts/verify.sh
 
 # UI contracts & compiled Swift HUD binary smoke tests only
