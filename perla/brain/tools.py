@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from perla.actions.browser_agent import BrowserActionGuard, is_browser_tool
 from perla.actions.commands import fetch_weather, search_local_files
@@ -62,6 +62,8 @@ class BrainToolRegistry:
         shell_watcher: Optional[Any] = None,
         mentor: Optional[Any] = None,
         browser_guard: Optional[BrowserActionGuard] = None,
+        worker_pool: Optional[Any] = None,
+        delegate_fn: Optional[Callable[[str, str, str], dict[str, Any]]] = None,
         allowed_tools: Optional[frozenset[str] | set[str] | tuple[str, ...]] = None,
     ) -> None:
         self.memory = memory or PersonalMemoryManager()
@@ -72,6 +74,8 @@ class BrainToolRegistry:
         self.rag_index: Optional[Any] = rag_index
         self.shell_watcher: Optional[Any] = shell_watcher
         self.mentor: Optional[Any] = mentor
+        self.worker_pool: Optional[Any] = worker_pool
+        self.delegate_fn: Optional[Callable[[str, str, str], dict[str, Any]]] = delegate_fn
         self.allowed_tools: Optional[frozenset[str]] = (
             frozenset(allowed_tools) if allowed_tools is not None else None
         )
@@ -492,6 +496,78 @@ class BrainToolRegistry:
                 },
             },
         ]
+        if self.worker_pool is not None:
+            builtin.extend(
+                [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "delegate_task",
+                            "description": (
+                                "Delegate a heavy coding, codebase audit, or deep research task to a background "
+                                "WorkerPool agent so the conversational voice/chat turn stays immediately responsive."
+                            ),
+                            "parameters": {
+                                "type": "object",
+                                "properties": {
+                                    "prompt": {
+                                        "type": "string",
+                                        "description": "Full instructions for the background worker.",
+                                    },
+                                    "kind": {
+                                        "type": "string",
+                                        "enum": ["general", "coding", "research", "session_relay"],
+                                        "description": "Task category (default 'general').",
+                                        "default": "general",
+                                    },
+                                    "title": {
+                                        "type": "string",
+                                        "description": "Optional short human-readable task title.",
+                                        "default": "",
+                                    },
+                                },
+                                "required": ["prompt"],
+                            },
+                        },
+                    },
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "list_worker_tasks",
+                            "description": (
+                                "Return a redacted JSON snapshot of current and recent background orchestrator worker tasks."
+                            ),
+                            "parameters": {
+                                "type": "object",
+                                "properties": {
+                                    "active_only": {
+                                        "type": "boolean",
+                                        "description": "If true, include only queued/running tasks (default false).",
+                                        "default": False,
+                                    }
+                                },
+                            },
+                        },
+                    },
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "cancel_worker_task",
+                            "description": "Cancel a queued or running background orchestrator worker task by its numeric ID.",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {
+                                    "task_id": {
+                                        "type": "integer",
+                                        "description": "Numeric task ID to cancel.",
+                                    }
+                                },
+                                "required": ["task_id"],
+                            },
+                        },
+                    },
+                ]
+            )
         if self.mcp_manager is not None and self.allowed_tools is None:
             try:
                 builtin.extend(self.mcp_manager.get_openai_tool_schemas())
@@ -978,6 +1054,95 @@ class BrainToolRegistry:
                 return (
                     f"Created FSRS-6 card#{card['id']} on {card['concept_id']} "
                     f"(type={card['card_type']}, L{card['bloom_level']})."
+                )
+
+        if name in ("delegate_task", "list_worker_tasks", "cancel_worker_task"):
+            if self.worker_pool is None:
+                return json.dumps(
+                    {"ok": False, "error": "Background worker pool is not configured."},
+                    ensure_ascii=False,
+                )
+
+            if name == "delegate_task":
+                prompt = str(args.get("prompt") or "").strip()
+                kind = str(args.get("kind") or "general").strip().lower() or "general"
+                title = str(args.get("title") or "").strip()
+                if not prompt:
+                    return json.dumps(
+                        {"ok": False, "error": "prompt is required."},
+                        ensure_ascii=False,
+                    )
+                if self.allowed_tools is not None:
+                    from perla.bridge.telegram import check_remote_safety
+
+                    safe, block_reason = check_remote_safety(prompt)
+                    if not safe:
+                        return json.dumps(
+                            {"ok": False, "status": "blocked", "error": block_reason},
+                            ensure_ascii=False,
+                        )
+                if self.delegate_fn is None:
+                    return json.dumps(
+                        {"ok": False, "error": "Delegation handler is not configured."},
+                        ensure_ascii=False,
+                    )
+                res = self.delegate_fn(prompt, kind, title)
+                return json.dumps(res, ensure_ascii=False)
+
+            if name == "list_worker_tasks":
+                active_only = bool(args.get("active_only", False))
+                snap = dict(self.worker_pool.status_snapshot(limit=8))
+                raw_tasks = snap.get("tasks") or []
+                tasks_out: list[dict[str, Any]] = []
+                for item in raw_tasks:
+                    if not isinstance(item, dict):
+                        continue
+                    if active_only and not bool(item.get("is_active")):
+                        continue
+                    t = dict(item)
+                    t.pop("prompt", None)
+                    for field_name in ("summary", "progress", "error"):
+                        val = t.get(field_name)
+                        if isinstance(val, str) and len(val) > 200:
+                            t[field_name] = _clip(val, limit=200)
+                    tasks_out.append(t)
+                snap["tasks"] = tasks_out
+                encoded = json.dumps(snap, ensure_ascii=False)
+                while len(encoded) > _MAX_TOOL_OUTPUT_CHARS and snap["tasks"]:
+                    snap["tasks"].pop()
+                    snap["truncated"] = True
+                    encoded = json.dumps(snap, ensure_ascii=False)
+                return encoded
+
+            if name == "cancel_worker_task":
+                raw_tid = args.get("task_id")
+                if isinstance(raw_tid, bool):
+                    return json.dumps(
+                        {"ok": False, "error": "Valid integer task_id is required."},
+                        ensure_ascii=False,
+                    )
+                try:
+                    tid = int(raw_tid)
+                except (TypeError, ValueError):
+                    return json.dumps(
+                        {"ok": False, "error": "Valid integer task_id is required."},
+                        ensure_ascii=False,
+                    )
+                cancelled = bool(self.worker_pool.cancel(tid))
+                task = (
+                    self.worker_pool.get_task(tid)
+                    if hasattr(self.worker_pool, "get_task")
+                    else None
+                )
+                status = task.status if task is not None else "not_found"
+                msg = (
+                    f"Task #{tid} cancelled."
+                    if cancelled
+                    else f"Task #{tid} could not be cancelled (status={status})."
+                )
+                return json.dumps(
+                    {"ok": cancelled, "task_id": tid, "status": status, "message": msg},
+                    ensure_ascii=False,
                 )
 
         if name.startswith("mcp__") and self.mcp_manager is not None:

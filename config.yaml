@@ -373,3 +373,12 @@ mentor:
   daily_quiz_time: "09:30"
   weekly_report_day: "sun"
   passive_friction_enabled: true
+
+orchestrator:
+  # Multi-Worker Background Orchestrator (parallel non-blocking coding/research workers with per-repo write locks).
+  enabled: true
+  max_concurrent: 4
+  auto_delegate: true
+  speak_completions: true
+  telegram_notifications: true
+  worker_timeout_seconds: 300.0

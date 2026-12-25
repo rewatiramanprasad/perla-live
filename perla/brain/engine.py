@@ -101,6 +101,7 @@ class StandaloneBrain:
         self.mentor: Optional[Any] = mentor
         self.client = client or OpenAICompatStreamingClient()
         self._apple_fm_client = apple_fm_client
+        self._apple_fm_lock = threading.Lock()
         self.tools = tools or BrainToolRegistry(
             memory=self.memory,
             notes_timers=self.notes_timers,
@@ -124,15 +125,18 @@ class StandaloneBrain:
         self._apple_fm_probe = apple_fm_probe
 
     def _get_apple_fm_client(self) -> AppleFoundationModelsClient:
-        if self._apple_fm_client is None:
-            self._apple_fm_client = AppleFoundationModelsClient()
-        return self._apple_fm_client
+        with self._apple_fm_lock:
+            if self._apple_fm_client is None:
+                self._apple_fm_client = AppleFoundationModelsClient()
+            return self._apple_fm_client
 
     def close(self) -> None:
         """Release any managed MCP server or Apple FoundationModels subprocesses cleanly."""
-        if self._apple_fm_client is not None:
+        with self._apple_fm_lock:
+            client = self._apple_fm_client
+        if client is not None:
             try:
-                self._apple_fm_client.close()
+                client.close()
             except Exception:
                 pass
         self.tools.close()

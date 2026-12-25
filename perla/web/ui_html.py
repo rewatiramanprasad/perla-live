@@ -408,6 +408,24 @@ _DASHBOARD_HTML_TEMPLATE = """<!doctype html>
   <!-- 1. Overview & Health -->
   <section id="panel-overview" class="panel active">
     <div class="grid" id="overview-metrics"></div>
+    <div class="card" id="live-workers-card" style="margin-bottom:18px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:10px;flex-wrap:wrap;">
+        <div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <h2 style="margin:0;">Live Workers</h2>
+            <span class="badge off" id="workers-active-badge">0 active</span>
+          </div>
+          <div class="row-sub" id="workers-summary">Loading background orchestrator workers…</div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button type="button" onclick="loadWorkers()">Refresh</button>
+          <button type="button" class="danger" id="workers-cancel-all-btn" onclick="cancelAllWorkers()" disabled>Cancel All</button>
+        </div>
+      </div>
+      <div class="list" id="workers-list">
+        <div class="row-sub">No background worker tasks yet.</div>
+      </div>
+    </div>
     <div class="card" id="telemetry-card" style="margin-bottom:18px;">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:10px;flex-wrap:wrap;">
         <div>
@@ -799,6 +817,7 @@ async function loadOverview() {
     document.getElementById('doctor-checks').innerHTML = (data.checks || []).map(c =>
       `<div class="row"><div class="row-left"><div class="row-title">${esc(c.name)}</div><div class="row-sub">${esc(c.detail)}</div></div><span class="badge ${c.ok ? 'ok' : 'warn'}">${c.ok ? 'OK' : 'WARN'}</span></div>`
     ).join('');
+    loadWorkers();
     loadTelemetry();
     loadPlugins();
     loadClipboard();
@@ -2275,6 +2294,191 @@ async function handleMentorFriction(suggestionId, action, container) {
   });
 }
 
+let __workersPollTimer = null;
+let __lastHeartbeatWorkersActive = null;
+
+function updateWorkersActiveBadge(activeCount) {
+  const badge = document.getElementById('workers-active-badge');
+  const cancelAllBtn = document.getElementById('workers-cancel-all-btn');
+  const count = Math.max(0, Number.isFinite(Number(activeCount)) ? Number(activeCount) : 0);
+  if (badge) {
+    badge.textContent = count > 0 ? (count + ' active') : '0 active';
+    badge.className = 'badge ' + (count > 0 ? 'ok' : 'off');
+  }
+  if (cancelAllBtn) {
+    cancelAllBtn.disabled = count <= 0;
+  }
+}
+
+function formatWorkerElapsed(task) {
+  if (!task || typeof task !== 'object') return '';
+  const rawSec = task.elapsed_seconds !== undefined ? task.elapsed_seconds : task.elapsed_s;
+  const num = Number(rawSec);
+  if (rawSec !== null && rawSec !== undefined && Number.isFinite(num) && num >= 0) {
+    return num >= 60 ? (Math.floor(num / 60) + 'm ' + (num % 60).toFixed(0) + 's') : (num.toFixed(1) + 's');
+  }
+  return '';
+}
+
+function workerStatusBadgeClass(status) {
+  const st = String(status || '').toLowerCase();
+  if (st === 'running') return 'badge ok';
+  if (st === 'queued' || st === 'pending') return 'badge warn';
+  if (st === 'completed' || st === 'done' || st === 'succeeded') return 'badge route-local';
+  if (st === 'failed' || st === 'error' || st === 'timeout') return 'badge danger';
+  return 'badge off';
+}
+
+function renderWorkersList(data) {
+  const sumEl = document.getElementById('workers-summary');
+  const listEl = document.getElementById('workers-list');
+  const cancelAllBtn = document.getElementById('workers-cancel-all-btn');
+  if (!listEl) return;
+
+  const available = Boolean(data && data.available);
+  const activeCount = Math.max(0, Number((data && data.active_count) || 0));
+  const maxConcurrent = Math.max(0, Number((data && data.max_concurrent) || 0));
+  const tasks = Array.isArray(data && data.tasks) ? data.tasks : [];
+
+  updateWorkersActiveBadge(activeCount);
+  if (cancelAllBtn) {
+    cancelAllBtn.disabled = (!available || activeCount <= 0);
+  }
+
+  if (sumEl) {
+    if (!available) {
+      sumEl.textContent = 'Worker pool not attached (standalone dashboard mode)';
+    } else {
+      const capPart = maxConcurrent > 0 ? (' / max ' + maxConcurrent) : '';
+      sumEl.textContent = activeCount + ' active' + capPart + ' · ' + tasks.length + ' task(s) tracked';
+    }
+  }
+
+  listEl.textContent = '';
+  if (!available) {
+    const empty = document.createElement('div');
+    empty.className = 'row-sub';
+    empty.textContent = 'Start Perla live orchestrator to dispatch and monitor parallel background workers.';
+    listEl.appendChild(empty);
+    return;
+  }
+  if (!tasks.length) {
+    const empty = document.createElement('div');
+    empty.className = 'row-sub';
+    empty.textContent = 'No background worker tasks yet.';
+    listEl.appendChild(empty);
+    return;
+  }
+
+  for (const t of tasks) {
+    const row = document.createElement('div');
+    row.className = 'row';
+    row.style.flexWrap = 'wrap';
+
+    const left = document.createElement('div');
+    left.className = 'row-left';
+
+    const taskIdRaw = t.task_id !== undefined ? t.task_id : t.id;
+    const taskIdNum = Number(taskIdRaw);
+    const hasNumericId = Number.isInteger(taskIdNum) && taskIdNum > 0;
+    const statusStr = String(t.status || 'unknown').toLowerCase();
+    const isActive = statusStr === 'running' || statusStr === 'queued' || statusStr === 'pending';
+
+    const title = document.createElement('div');
+    title.className = 'row-title';
+    title.textContent = '#' + String(taskIdRaw ?? '?') + ' ' + String(t.title || 'Worker Task');
+    left.appendChild(title);
+
+    const metaParts = [];
+    const elapsedTxt = formatWorkerElapsed(t);
+    if (elapsedTxt) metaParts.push(elapsedTxt);
+    const detailText = String(t.error || t.progress || t.summary || '').trim();
+    if (detailText) metaParts.push(detailText);
+
+    const sub = document.createElement('div');
+    sub.className = 'row-sub';
+    sub.textContent = metaParts.join(' · ') || 'Waiting for status update…';
+    left.appendChild(sub);
+
+    const actions = document.createElement('div');
+    actions.style.display = 'flex';
+    actions.style.alignItems = 'center';
+    actions.style.gap = '6px';
+    actions.style.flexWrap = 'wrap';
+
+    if (t.kind) {
+      const kindBadge = document.createElement('span');
+      kindBadge.className = 'badge route-agy';
+      kindBadge.textContent = String(t.kind);
+      actions.appendChild(kindBadge);
+    }
+
+    if (t.worker_type) {
+      const typeBadge = document.createElement('span');
+      typeBadge.className = 'badge route-brain';
+      typeBadge.textContent = String(t.worker_type);
+      actions.appendChild(typeBadge);
+    }
+
+    const statusBadge = document.createElement('span');
+    statusBadge.className = workerStatusBadgeClass(statusStr);
+    statusBadge.textContent = statusStr;
+    actions.appendChild(statusBadge);
+
+    if (isActive && hasNumericId) {
+      const cancelBtn = document.createElement('button');
+      cancelBtn.type = 'button';
+      cancelBtn.className = 'danger';
+      cancelBtn.textContent = 'Cancel';
+      cancelBtn.addEventListener('click', () => cancelWorkerTask(taskIdNum, cancelBtn));
+      actions.appendChild(cancelBtn);
+    }
+
+    row.appendChild(left);
+    row.appendChild(actions);
+    listEl.appendChild(row);
+  }
+}
+
+async function loadWorkers() {
+  try {
+    const data = await api('/api/workers');
+    renderWorkersList(data);
+    clearTimeout(__workersPollTimer);
+    if (data && data.available && Number(data.active_count || 0) > 0) {
+      __workersPollTimer = setTimeout(() => loadWorkers(), 2500);
+    }
+  } catch (e) { toast(e.message, true); }
+}
+
+async function cancelWorkerTask(taskId, btn) {
+  if (btn) btn.disabled = true;
+  try {
+    const data = await api('/api/workers/' + encodeURIComponent(String(taskId)) + '/cancel', {
+      method: 'POST',
+      body: '{}',
+    });
+    toast(data.cancelled ? ('Cancelled worker #' + taskId) : ('Worker #' + taskId + ' is no longer active'));
+    await loadWorkers();
+  } catch (e) {
+    if (btn) btn.disabled = false;
+    toast(e.message, true);
+  }
+}
+
+async function cancelAllWorkers() {
+  const btn = document.getElementById('workers-cancel-all-btn');
+  if (btn) btn.disabled = true;
+  try {
+    const data = await api('/api/workers/cancel-all', { method: 'POST', body: '{}' });
+    toast('Cancelled ' + Number(data.cancelled_count || 0) + ' active worker(s)');
+    await loadWorkers();
+  } catch (e) {
+    toast(e.message, true);
+    await loadWorkers();
+  }
+}
+
 // SSE Live Heartbeat
 function connectSSE() {
   try {
@@ -2285,7 +2489,14 @@ function connectSSE() {
       dot.className = 'dot';
       try {
         const d = JSON.parse(ev.data);
-        lbl.textContent = 'Live · ' + (d.backend || 'perla') + ' · ' + (d.pending_todos || 0) + ' todo(s)';
+        const workersActive = Number(d.workers_active || 0);
+        const workersPart = workersActive > 0 ? (' · ' + workersActive + ' worker(s)') : '';
+        lbl.textContent = 'Live · ' + (d.backend || 'perla') + ' · ' + (d.pending_todos || 0) + ' todo(s)' + workersPart;
+        updateWorkersActiveBadge(workersActive);
+        if (__lastHeartbeatWorkersActive !== null && __lastHeartbeatWorkersActive !== workersActive) {
+          loadWorkers();
+        }
+        __lastHeartbeatWorkersActive = workersActive;
       } catch (_) {
         lbl.textContent = 'Live';
       }

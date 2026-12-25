@@ -62,6 +62,7 @@ from perla.memory.voice_capture import (
     FilingReceipt,
     VoiceCaptureTriage,
 )
+from perla.orchestrator import OrchestratorCommandHandler, is_orchestrator_command
 from perla.plugins import PluginManager
 from perla.proactive.automations import PersonalAutomationManager
 from perla.tts.text_cleaner import condense_for_speech
@@ -150,6 +151,8 @@ REMOTE_SAFE_BRAIN_TOOLS: frozenset[str] = frozenset(
         "mentor_record_review",
         "mentor_create_card",
         "mentor_roast_code",
+        "list_worker_tasks",
+        "cancel_worker_task",
     }
 )
 
@@ -1791,6 +1794,7 @@ class TelegramBridge:
         mentor_manager: Optional[Any] = None,
         vault_sync: Optional[Any] = None,
         quiz_session: Optional[Any] = None,
+        worker_pool: Optional[Any] = None,
         _owns_brain: bool = False,
     ) -> None:
         env_token, env_chat = resolve_telegram_credentials(
@@ -1885,6 +1889,10 @@ class TelegramBridge:
         self.mentor_manager: Optional[Any] = mentor_manager
         self.vault_sync: Optional[Any] = vault_sync
         self.quiz_session: Optional[Any] = quiz_session
+        self.worker_pool: Optional[Any] = worker_pool
+        self.orchestrator_commands: Optional[OrchestratorCommandHandler] = (
+            OrchestratorCommandHandler(worker_pool) if worker_pool is not None else None
+        )
         if self.mentor_manager is not None:
             from perla.mentor.telegram_quiz import (
                 TelegramQuizSession,
@@ -3324,6 +3332,12 @@ class TelegramBridge:
         if job_ctrl is not None:
             return job_ctrl
 
+        # 2b-ii. Instant Multi-Worker Orchestrator commands ('/workers', 'cancel task <id>', etc.)
+        if self.orchestrator_commands is not None:
+            orch_res = self.orchestrator_commands.handle(clean)
+            if orch_res.matched:
+                return (orch_res.message, "orchestrator")
+
         # 2c. Interactive Mission Control Card (`/mission`, `mission`, `sessions card`) & session reset
         if _RESET_SESSION_RE.match(clean.strip(" .,!?")):
             self._active_session_id = None
@@ -3500,6 +3514,7 @@ class TelegramBridge:
                 or _MISSION_CONTROL_RE.match(clean.strip(" .,!?"))
                 or _MENTOR_QUIZ_CMD_RE.match(clean.strip(" .,!?"))
                 or _MENTOR_RADAR_CMD_RE.match(clean.strip(" .,!?"))
+                or is_orchestrator_command(clean)
                 or self.voice_capture.is_capture_intent(clean)
             ):
                 self.quiz_session.cancel_explanation(eff_chat_id)
@@ -3527,6 +3542,12 @@ class TelegramBridge:
         job_ctrl = self._handle_job_control_command(clean)
         if job_ctrl is not None:
             return job_ctrl
+
+        # 3a-ii. Instant Multi-Worker Orchestrator commands directly in poll loop (~1ms, zero LLM stall)
+        if self.orchestrator_commands is not None:
+            orch_res = self.orchestrator_commands.handle(clean)
+            if orch_res.matched:
+                return (orch_res.message, "orchestrator")
 
         # 3b. Instant Mission Control, Senior SWE Mentor, & Capture commands directly in poll loop
         if _RESET_SESSION_RE.match(clean.strip(" .,!?")):
@@ -4232,6 +4253,7 @@ def build_bridge_from_config(
     mentor_manager: Optional[Any] = None,
     vault_sync: Optional[Any] = None,
     quiz_session: Optional[Any] = None,
+    worker_pool: Optional[Any] = None,
 ) -> TelegramBridge:
     """Create a configured `TelegramBridge` wired to agy (with free Brain fallback), Vision, Automations, and File Delivery."""
     mem = memory or PersonalMemoryManager()
@@ -4266,6 +4288,7 @@ def build_bridge_from_config(
             brain_config=config.brain,
             shell_watcher=eff_shell_watcher,
             mentor=eff_mentor,
+            worker_pool=worker_pool,
             allowed_tools=REMOTE_SAFE_BRAIN_TOOLS,
         )
         br: StandaloneBrain = StandaloneBrain(
@@ -4348,6 +4371,7 @@ def build_bridge_from_config(
         mentor_manager=eff_mentor,
         vault_sync=eff_vault_sync,
         quiz_session=quiz_session,
+        worker_pool=worker_pool,
         _owns_brain=owns_brain,
     )
 

@@ -21,8 +21,10 @@ import logging
 import os
 import re
 import shutil
+import signal
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
 import urllib.parse
@@ -422,6 +424,69 @@ def _is_agy_print_timeout(returncode: int, stdout: str, stderr: str) -> bool:
     )
 
 
+def _terminate_process_tree(proc_p: subprocess.Popen[str]) -> None:
+    """Terminate ``proc_p`` and any spawned child/grandchild processes cleanly."""
+    if proc_p.poll() is not None:
+        return
+
+    if sys.platform == "win32":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc_p.pid)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3.0,
+                check=False,
+                **win_no_window_kwargs(),
+            )
+            proc_p.wait(timeout=1.5)
+            return
+        except Exception:
+            try:
+                proc_p.kill()
+                proc_p.wait(timeout=1.0)
+            except Exception:
+                pass
+            return
+
+    if os.name == "posix":
+        try:
+            os.killpg(proc_p.pid, signal.SIGTERM)
+        except (ProcessLookupError, OSError):
+            try:
+                proc_p.terminate()
+            except Exception:
+                pass
+        try:
+            proc_p.wait(timeout=1.5)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            os.killpg(proc_p.pid, signal.SIGKILL)
+        except (ProcessLookupError, OSError):
+            try:
+                proc_p.kill()
+            except Exception:
+                pass
+        try:
+            proc_p.wait(timeout=1.0)
+        except Exception:
+            pass
+        return
+
+    try:
+        proc_p.terminate()
+        proc_p.wait(timeout=1.5)
+    except Exception:
+        try:
+            proc_p.kill()
+            proc_p.wait(timeout=1.0)
+        except Exception:
+            pass
+
+
 def _run_subprocess_cancellable(
     cmd: list[str],
     *,
@@ -439,6 +504,8 @@ def _run_subprocess_cancellable(
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=timeout,
                 check=False,
                 **win_no_window_kwargs(),
@@ -450,39 +517,28 @@ def _run_subprocess_cancellable(
     if cancel_event.is_set():
         return (False, True, -1, "", "")
 
-    proc_p = subprocess.Popen(
-        cmd,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
         **win_no_window_kwargs(),
-    )
+    }
+    if os.name == "posix":
+        popen_kwargs["start_new_session"] = True
+
+    proc_p = subprocess.Popen(cmd, **popen_kwargs)
     deadline = time.monotonic() + max(0.5, float(timeout))
     try:
         while True:
             if cancel_event.is_set():
-                try:
-                    proc_p.terminate()
-                    proc_p.wait(timeout=1.5)
-                except Exception:
-                    try:
-                        proc_p.kill()
-                        proc_p.wait(timeout=1.0)
-                    except Exception:
-                        pass
+                _terminate_process_tree(proc_p)
                 return (False, True, -1, "", "")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                try:
-                    proc_p.terminate()
-                    proc_p.wait(timeout=1.5)
-                except Exception:
-                    try:
-                        proc_p.kill()
-                        proc_p.wait(timeout=1.0)
-                    except Exception:
-                        pass
+                _terminate_process_tree(proc_p)
                 return (True, False, -1, "", "")
             try:
                 out, err = proc_p.communicate(timeout=min(0.15, remaining))

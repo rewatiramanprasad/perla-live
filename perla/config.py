@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import math
 import os
 import tempfile
 from dataclasses import dataclass, field, fields
@@ -654,6 +655,44 @@ class MentorConfig:
 
 
 @dataclass
+class OrchestratorConfig:
+    enabled: bool = True
+    max_concurrent: int = 4
+    auto_delegate: bool = True
+    speak_completions: bool = True
+    telegram_notifications: bool = True
+    worker_timeout_seconds: float = 300.0
+
+    def __post_init__(self) -> None:
+        self.enabled = True if self.enabled is None else bool(self.enabled)
+        self.auto_delegate = True if self.auto_delegate is None else bool(self.auto_delegate)
+        self.speak_completions = (
+            True if self.speak_completions is None else bool(self.speak_completions)
+        )
+        self.telegram_notifications = (
+            True if self.telegram_notifications is None else bool(self.telegram_notifications)
+        )
+        try:
+            if self.max_concurrent is None or isinstance(self.max_concurrent, bool):
+                self.max_concurrent = 4
+            else:
+                self.max_concurrent = max(1, min(8, int(self.max_concurrent)))
+        except (TypeError, ValueError, OverflowError):
+            self.max_concurrent = 4
+        try:
+            if self.worker_timeout_seconds is None or isinstance(self.worker_timeout_seconds, bool):
+                self.worker_timeout_seconds = 300.0
+            else:
+                val = float(self.worker_timeout_seconds)
+                if not math.isfinite(val):
+                    self.worker_timeout_seconds = 300.0
+                else:
+                    self.worker_timeout_seconds = max(10.0, min(3600.0, val))
+        except (TypeError, ValueError):
+            self.worker_timeout_seconds = 300.0
+
+
+@dataclass
 class PerlaConfig:
     wake: WakeConfig = field(default_factory=WakeConfig)
     stt: STTConfig = field(default_factory=STTConfig)
@@ -677,6 +716,7 @@ class PerlaConfig:
     dictation: DictationConfig = field(default_factory=DictationConfig)
     shell_hook: ShellHookConfig = field(default_factory=ShellHookConfig)
     mentor: MentorConfig = field(default_factory=MentorConfig)
+    orchestrator: OrchestratorConfig = field(default_factory=OrchestratorConfig)
 
 
 def _build_section(cls: type[T], raw: Any) -> T:
@@ -759,5 +799,6 @@ def load_config(path: Optional[str | Path] = None) -> PerlaConfig:
         dictation=_build_section(DictationConfig, raw_data.get("dictation")),
         shell_hook=_build_section(ShellHookConfig, raw_data.get("shell_hook")),
         mentor=_build_section(MentorConfig, raw_data.get("mentor")),
+        orchestrator=_build_section(OrchestratorConfig, raw_data.get("orchestrator")),
     )
     return _apply_env_overrides(cfg)

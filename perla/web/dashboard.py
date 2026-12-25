@@ -326,6 +326,7 @@ class DashboardServer:
         clipboard_memory: Optional[ClipboardMemoryManager] = None,
         voice_preview_fn: Optional[Callable[..., Any]] = None,
         mentor_manager: Optional[Any] = None,
+        worker_pool: Optional[Any] = None,
     ) -> None:
         self.config_path = (
             Path(config_path)
@@ -358,6 +359,7 @@ class DashboardServer:
         self._plugins_sig: Optional[tuple[Any, ...]] = None
         self._clipboard_memory: Optional[ClipboardMemoryManager] = clipboard_memory
         self._mentor_manager: Optional[Any] = mentor_manager
+        self._worker_pool: Optional[Any] = worker_pool
         self._session_watcher: MultiSessionManager = (
             session_watcher
             if session_watcher is not None
@@ -388,6 +390,11 @@ class DashboardServer:
     @property
     def is_running(self) -> bool:
         return self._httpd is not None and not self._stop_event.is_set()
+
+    def set_worker_pool(self, pool: Any) -> None:
+        """Attach or detach the background orchestrator worker pool."""
+        with self._lock:
+            self._worker_pool = pool
 
     def _run_doctor_checks(self) -> list[dict[str, Any]]:
         if self._doctor_fn is not None:
@@ -431,6 +438,7 @@ class DashboardServer:
             "pending_todos": pending_todos,
             "latency_turns": int(lat.get("count", 0)),
             "voiceprint_active": bool(self.config.wake.voiceprint_enabled and vp.is_enrolled()),
+            "workers_active": self._get_workers_active_count(),
         }
 
     def _get_overview(self) -> dict[str, Any]:
@@ -1413,6 +1421,131 @@ class DashboardServer:
             "error": "Unsupported friction action. Expected 'accept' or 'dismiss'."
         }
 
+    # ------------------------------------------------------------------
+    # Orchestrator Live Workers Pool API (duck-typed)
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def _sanitize_worker_value(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return redact_secrets(value)
+        if isinstance(value, list):
+            return [cls._sanitize_worker_value(item) for item in value]
+        if isinstance(value, dict):
+            return {str(k): cls._sanitize_worker_value(v) for k, v in value.items()}
+        return value
+
+    def _get_workers_active_count(self) -> int:
+        with self._lock:
+            pool = self._worker_pool
+        if pool is None:
+            return 0
+        snapshot_fn = getattr(pool, "status_snapshot", None)
+        if callable(snapshot_fn):
+            try:
+                snap = snapshot_fn()
+                if isinstance(snap, dict) and snap.get("active_count") is not None:
+                    return max(0, int(snap["active_count"]))
+            except Exception:
+                return 0
+        raw_active = getattr(pool, "active_count", 0)
+        try:
+            return max(0, int(raw_active() if callable(raw_active) else raw_active))
+        except Exception:
+            return 0
+
+    def _get_workers_status(self) -> dict[str, Any]:
+        with self._lock:
+            pool = self._worker_pool
+        if pool is None:
+            return {
+                "available": False,
+                "active_count": 0,
+                "max_concurrent": 0,
+                "tasks": [],
+            }
+        snapshot_fn = getattr(pool, "status_snapshot", None)
+        if not callable(snapshot_fn):
+            return {
+                "available": False,
+                "active_count": 0,
+                "max_concurrent": 0,
+                "tasks": [],
+            }
+        try:
+            raw = snapshot_fn()
+        except Exception as exc:
+            logger.warning("Failed to read worker_pool status_snapshot: %s", exc)
+            return {
+                "available": True,
+                "active_count": 0,
+                "max_concurrent": 0,
+                "tasks": [],
+                "error": redact_secrets(str(exc)),
+            }
+        snap = raw if isinstance(raw, dict) else {}
+        raw_tasks = snap.get("tasks")
+        tasks_out: list[dict[str, Any]] = []
+        if isinstance(raw_tasks, list):
+            for item in raw_tasks:
+                if hasattr(item, "to_dict") and callable(item.to_dict):
+                    task_dict = item.to_dict()
+                elif isinstance(item, dict):
+                    task_dict = dict(item)
+                else:
+                    continue
+                if isinstance(task_dict, dict):
+                    task_dict.pop("prompt", None)
+                    tasks_out.append(self._sanitize_worker_value(task_dict))
+        try:
+            active_count = max(0, int(snap.get("active_count", 0)))
+        except (TypeError, ValueError):
+            active_count = 0
+        try:
+            max_concurrent = max(0, int(snap.get("max_concurrent", 0)))
+        except (TypeError, ValueError):
+            max_concurrent = 0
+        return {
+            "available": True,
+            "active_count": active_count,
+            "max_concurrent": max_concurrent,
+            "tasks": tasks_out,
+        }
+
+    def _cancel_worker_task(self, raw_task_id: Any) -> tuple[int, dict[str, Any]]:
+        try:
+            task_id = self._parse_strict_positive_int(raw_task_id, field_name="task_id")
+        except ValueError as exc:
+            return HTTPStatus.BAD_REQUEST, {"error": str(exc)}
+        with self._lock:
+            pool = self._worker_pool
+        cancel_fn = getattr(pool, "cancel", None) if pool is not None else None
+        if pool is None or not callable(cancel_fn):
+            return HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Worker pool is not available."}
+        try:
+            cancelled = bool(cancel_fn(task_id))
+        except Exception as exc:
+            logger.warning("Worker cancel(%s) failed: %s", task_id, exc)
+            return HTTPStatus.INTERNAL_SERVER_ERROR, {
+                "error": f"Failed to cancel worker task #{task_id}: {redact_secrets(str(exc))}"
+            }
+        return HTTPStatus.OK, {"ok": True, "cancelled": cancelled, "task_id": task_id}
+
+    def _cancel_all_workers(self) -> tuple[int, dict[str, Any]]:
+        with self._lock:
+            pool = self._worker_pool
+        cancel_all_fn = getattr(pool, "cancel_all", None) if pool is not None else None
+        if pool is None or not callable(cancel_all_fn):
+            return HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Worker pool is not available."}
+        try:
+            cancelled_count = max(0, int(cancel_all_fn()))
+        except Exception as exc:
+            logger.warning("Worker cancel_all() failed: %s", exc)
+            return HTTPStatus.INTERNAL_SERVER_ERROR, {
+                "error": f"Failed to cancel all workers: {redact_secrets(str(exc))}"
+            }
+        return HTTPStatus.OK, {"ok": True, "cancelled_count": cancelled_count}
+
     def _get_models(self) -> dict[str, Any]:
         mdir = self._get_models_dir()
         items = get_models_status(models_dir=mdir)
@@ -1695,6 +1828,9 @@ class DashboardServer:
                 if route == "/api/mentor/radar":
                     self._send_json(HTTPStatus.OK, dash._get_mentor_radar())
                     return
+                if route == "/api/workers":
+                    self._send_json(HTTPStatus.OK, dash._get_workers_status())
+                    return
 
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {route}"})
 
@@ -1814,6 +1950,22 @@ class DashboardServer:
                 if route == "/api/mentor/friction":
                     status, data = dash._mentor_friction_action(body)
                     self._send_json(status, data)
+                    return
+                if route == "/api/workers/cancel":
+                    status, data = dash._cancel_worker_task(body.get("task_id"))
+                    self._send_json(status, data)
+                    return
+                if route == "/api/workers/cancel-all":
+                    status, data = dash._cancel_all_workers()
+                    self._send_json(status, data)
+                    return
+                if route.startswith("/api/workers/") and route.endswith("/cancel"):
+                    mid = route[len("/api/workers/") : -len("/cancel")]
+                    if mid.isascii() and mid.isdigit() and int(mid) > 0:
+                        status, data = dash._cancel_worker_task(int(mid))
+                        self._send_json(status, data)
+                        return
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid worker task ID."})
                     return
 
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {route}"})

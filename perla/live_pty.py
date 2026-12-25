@@ -68,7 +68,9 @@ from perla.audio.wake_word import StreamingWakeWordDetector
 from perla.brain import StandaloneBrain, is_standalone_backend
 from perla.brain.providers import load_secrets_env, resolve_provider_chain
 from perla.brain.streaming_client import OpenAICompatStreamingClient
+from perla.brain.tools import BrainToolRegistry
 from perla.bridge import TelegramBridge, build_bridge_from_config, is_agy_failure_response
+from perla.bridge.telegram import run_agy_headless_query
 from perla.config import (
     PerlaConfig,
     load_config,
@@ -89,7 +91,7 @@ from perla.gateway.claude_watcher import (
     snapshot_claude_session_files,
 )
 from perla.gateway.multi_cli import MultiCLIGateway
-from perla.gateway.session_watcher import MultiSessionManager
+from perla.gateway.session_watcher import MultiSessionManager, _run_subprocess_cancellable
 from perla.meetings import MeetingCopilot
 from perla.memory import ClipboardMemoryManager, PersonalMemoryManager
 from perla.mentor import (
@@ -99,6 +101,14 @@ from perla.mentor import (
     TelegramQuizSession,
     WorkFrictionWatcher,
     parse_and_strip_mentor_eval,
+)
+from perla.orchestrator import (
+    OrchestratorCommandHandler,
+    OrchestratorNotifier,
+    OrchestratorRouter,
+    OrchestratorTask,
+    RouteDecision,
+    WorkerPool,
 )
 from perla.plugins import PluginManager
 from perla.proactive import SPEAK as PROACTIVE_SPEAK
@@ -223,6 +233,27 @@ def _extract_agy_conversation_id(config: PerlaConfig) -> Optional[str]:
     except Exception:
         pass
     return None
+
+
+def _strip_agy_conversation_args(extra_args: list[Any]) -> list[str]:
+    """Strip live conversation flags (`--conversation`, `-r`, `--resume`) from agy `extra_args`."""
+    cleaned: list[str] = []
+    args = [str(a) for a in (extra_args or [])]
+    i = 0
+    while i < len(args):
+        tok = args[i].strip()
+        if tok in ("--conversation", "-r", "--resume"):
+            if i + 1 < len(args) and not args[i + 1].strip().startswith("-"):
+                i += 2
+            else:
+                i += 1
+            continue
+        if tok.startswith(("--conversation=", "--resume=", "-r=")):
+            i += 1
+            continue
+        cleaned.append(args[i])
+        i += 1
+    return cleaned
 
 
 def _discover_latest_agy_transcript(since_epoch: float = 0.0) -> Optional[Path]:
@@ -1342,6 +1373,7 @@ class PerlaLivePTY:
     ) -> None:
         self.config = config
         self.base_dir = base_dir
+        self.work_dir: Path = Path.cwd()
         self.config_path = config_path or (base_dir / "config.yaml")
         self.headless = bool(headless)
         self.backend = (
@@ -1507,6 +1539,13 @@ class PerlaLivePTY:
             if (self.mentor is not None and config.mentor.passive_friction_enabled)
             else None
         )
+        self.worker_pool: WorkerPool = WorkerPool(
+            max_concurrent=config.orchestrator.max_concurrent,
+            on_done=self._on_worker_task_done,
+        )
+        self.orchestrator_commands: OrchestratorCommandHandler = OrchestratorCommandHandler(
+            self.worker_pool
+        )
         self.brain: Optional[StandaloneBrain] = (
             self._create_standalone_brain() if self.is_standalone else None
         )
@@ -1555,6 +1594,7 @@ class PerlaLivePTY:
                 mentor_manager=self.mentor,
                 vault_sync=self.mentor_vault_sync,
                 quiz_session=self.mentor_quiz_session,
+                worker_pool=self.worker_pool,
             )
             if config.bridge.telegram.enabled
             else None
@@ -1632,6 +1672,7 @@ class PerlaLivePTY:
                 plugins=self.plugins,
                 clipboard_memory=self.clipboard_memory,
                 mentor_manager=self.mentor,
+                worker_pool=self.worker_pool,
             )
             if config.dashboard.enabled
             else None
@@ -2205,6 +2246,12 @@ class PerlaLivePTY:
             self._warm_backchannels_async(new_cfg)
         if getattr(self, "dashboard", None) is not None:
             self.dashboard.config = new_cfg
+        if getattr(self, "worker_pool", None) is not None:
+            setter = getattr(self.worker_pool, "set_max_concurrent", None)
+            if callable(setter):
+                setter(new_cfg.orchestrator.max_concurrent)
+            else:
+                self.worker_pool.max_concurrent = new_cfg.orchestrator.max_concurrent
         self.commands.default_city = new_cfg.weather.default_city
         self.github_watchdog.enabled = bool(new_cfg.github_watchdog.enabled)
         self.github_watchdog._configured_repos = list(new_cfg.github_watchdog.repos)
@@ -3459,6 +3506,33 @@ class PerlaLivePTY:
                 return
             text = clean_query
 
+            if self.config.orchestrator.enabled:
+                orch_decision = OrchestratorRouter.classify(
+                    text,
+                    active_backend=self.backend,
+                    auto_delegate=self.config.orchestrator.auto_delegate,
+                )
+                if orch_decision.route == "orchestrator_cmd":
+                    orch_res = self.orchestrator_commands.handle(text)
+                    if orch_res.matched:
+                        self._write_chat_output(orch_res.message)
+                        pill = OrchestratorNotifier.format_hud_pill(self.worker_pool)
+                        self._hud(
+                            "action",
+                            f"Perla · {pill}" if pill else "Perla · Workers",
+                            orch_res.message[:220],
+                        )
+                        if orch_res.message and not self._muted_event.is_set():
+                            spoken_text = self._select_spoken_text(orch_res.message)
+                            if spoken_text:
+                                self._enqueue_speech(spoken_text, record_latency=False)
+                        return
+                elif orch_decision.route == "delegate_worker" and self._should_delegate_query(
+                    text, orch_decision
+                ):
+                    self._spawn_orchestrator_task(orch_decision, source="voice")
+                    return
+
             now = time.monotonic()
             supersede_window = float(
                 getattr(self, "_supersede_window_seconds", _SUPERSEDE_WINDOW_SECONDS)
@@ -3963,8 +4037,21 @@ class PerlaLivePTY:
 
     def _create_standalone_brain(self) -> StandaloneBrain:
         """Instantiate `StandaloneBrain` using the current config and initialized managers."""
+        tools = BrainToolRegistry(
+            memory=self.memory,
+            notes_timers=self.notes_timers,
+            default_city=self.config.weather.default_city,
+            brain_config=self.config.brain,
+            rag_index=self.rag_index,
+            shell_watcher=self.shell_watcher,
+            mentor=self.mentor,
+            browser_guard=self.browser_guard,
+            worker_pool=getattr(self, "worker_pool", None),
+            delegate_fn=self._delegate_background_task,
+        )
         return StandaloneBrain(
             config=self.config.brain,
+            tools=tools,
             memory=self.memory,
             notes_timers=self.notes_timers,
             default_city=self.config.weather.default_city,
@@ -3976,6 +4063,369 @@ class PerlaLivePTY:
             mentor=self.mentor,
             browser_guard=self.browser_guard,
         )
+
+    @staticmethod
+    def _is_slow_session_command(text: str) -> bool:
+        """Return True for slow session prompt-sending/relaying commands that should run off `_voice_worker`."""
+        raw = (text or "").strip()
+        if not raw:
+            return False
+        return bool(
+            re.match(
+                r"^(?:please\s+|perla\s+)?"
+                r"(?:"
+                r"watched\s+session\s+(?:ko\s+)?(?:bolo|bol|bhejo|send\s+karo)\b|"
+                r"ask\s+watched\s+session\b|"
+                r"send\s+to\s+(?:watched\s+)?session\b|"
+                r"session\s+[^\s:]+(?:\s+[^\s:]+){0,3}?\s+(?:ko|se)\s+(?:bolo|bol|bhejo|send\s+karo|poocho|pucho)\b|"
+                r"(?:prompt|ask)\s+session\s+#?\S+\s*:?\s*\S+|"
+                r"relay\s+(?:session\s+)?.+?\s+to\s+(?:session\s+)?.+"
+                r")",
+                raw,
+                re.IGNORECASE | re.DOTALL,
+            )
+        )
+
+    def _should_delegate_query(self, text: str, decision: RouteDecision) -> bool:
+        """Guard auto-delegation so short single-sentence commands & in-flight supersedes stay direct."""
+        if decision.route != "delegate_worker":
+            return False
+        if decision.reason == "explicit_delegation":
+            return True
+        if self._has_unanswered_inflight_query():
+            return False
+        words = text.split()
+        if len(words) <= 3 and not re.search(
+            r"\b(?:full|suite|codebase|audit|verify\.sh|refactor(?:ing)?|skeptic|research|"
+            r"architecture|comparison|pr\s+review|pull\s+request|fix\s+all|deep\s+dive|"
+            r"implement(?:ation)?|build\s+(?:a\s+|the\s+)?feature)\b",
+            text,
+            re.IGNORECASE,
+        ):
+            return False
+        return True
+
+    def _build_worker_runner(
+        self, decision: RouteDecision
+    ) -> Callable[[OrchestratorTask, Callable[[str], None]], str]:
+        """Build a clean, cancellable WorkerPool runner for `decision.worker_type`."""
+        worker_type = (decision.worker_type or "brain_deep").strip().lower()
+
+        def _run_brain_deep(
+            task: OrchestratorTask,
+            report_progress: Callable[[str], None],
+        ) -> str:
+            if task.cancel_event.is_set():
+                return ""
+            report_progress("Running deep Brain analysis...")
+            temp_brain: Optional[StandaloneBrain] = None
+            brain = self.brain
+            brain_provider = (
+                str(getattr(getattr(brain, "config", None), "provider", "") or "")
+                .strip()
+                .lower()
+            )
+            if brain is None or brain_provider == "apple-fm":
+                isolated_tools = BrainToolRegistry(
+                    memory=self.memory,
+                    notes_timers=self.notes_timers,
+                    default_city=self.config.weather.default_city,
+                    mcp_manager=None,
+                    brain_config=self.config.brain,
+                    mentor=None,
+                    allowed_tools=frozenset(),
+                )
+                temp_brain = StandaloneBrain(
+                    config=self.config.brain,
+                    tools=isolated_tools,
+                    memory=self.memory,
+                    notes_timers=self.notes_timers,
+                    default_city=self.config.weather.default_city,
+                    memory_enabled=self.config.memory.enabled and self.config.memory.auto_inject,
+                    max_memory_items=self.config.memory.max_context_items,
+                    max_memory_chars=self.config.memory.max_context_chars,
+                    mcp_manager=None,
+                    mentor=None,
+                )
+                brain = temp_brain
+            try:
+                res = brain.respond(
+                    task.prompt,
+                    save_to_session=False,
+                    cancel_event=task.cancel_event,
+                    auto_persona=False,
+                    allow_tools=False,
+                    strip_mentor_eval=False,
+                )
+            finally:
+                if temp_brain is not None:
+                    try:
+                        temp_brain.close()
+                    except Exception:
+                        pass
+            if task.cancel_event.is_set() or getattr(res, "cancelled", False):
+                return ""
+            text_out = str(getattr(res, "text", "") or "").strip()
+            err_out = str(getattr(res, "error", "") or "").strip()
+            if text_out:
+                return text_out
+            if err_out:
+                raise RuntimeError(redact_secrets(err_out))
+            return ""
+
+        if worker_type == "agy_headless":
+            def _run_agy(
+                task: OrchestratorTask,
+                report_progress: Callable[[str], None],
+            ) -> str:
+                if task.cancel_event.is_set():
+                    return ""
+                spec = self.config.gateway.backends.get("agy") or {}
+                agy_binary = str(spec.get("binary") or "agy")
+                agy_extra = _strip_agy_conversation_args(list(spec.get("extra_args") or []))
+                timeout_s = float(self.config.orchestrator.worker_timeout_seconds)
+                bin_path = shutil.which(agy_binary)
+                if not bin_path:
+                    cand = Path.home() / ".local" / "bin" / agy_binary
+                    if cand.is_file() and os.access(cand, os.X_OK):
+                        bin_path = str(cand)
+                if not bin_path:
+                    report_progress("agy CLI unavailable; using StandaloneBrain...")
+                    return _run_brain_deep(task, report_progress)
+                report_progress("Running agy headless worker...")
+                ok, reply = run_agy_headless_query(
+                    task.prompt,
+                    timeout=timeout_s,
+                    binary=agy_binary,
+                    extra_args=agy_extra,
+                    cancel_event=task.cancel_event,
+                )
+                if task.cancel_event.is_set():
+                    return ""
+                if ok:
+                    return reply
+                if "not found" in reply.lower() or is_agy_failure_response(reply):
+                    try:
+                        return _run_brain_deep(task, report_progress)
+                    except Exception:
+                        pass
+                raise RuntimeError(redact_secrets(reply or "agy headless worker failed"))
+
+            return _run_agy
+
+        if worker_type == "claude_headless":
+            def _run_claude(
+                task: OrchestratorTask,
+                report_progress: Callable[[str], None],
+            ) -> str:
+                if task.cancel_event.is_set():
+                    return ""
+                spec = self.config.gateway.backends.get("claude") or {}
+                claude_binary = str(spec.get("binary") or "claude")
+                bin_path = shutil.which(claude_binary)
+                if not bin_path:
+                    cand = Path.home() / ".local" / "bin" / claude_binary
+                    if cand.is_file() and os.access(cand, os.X_OK):
+                        bin_path = str(cand)
+                if not bin_path:
+                    report_progress("claude CLI unavailable; using StandaloneBrain...")
+                    return _run_brain_deep(task, report_progress)
+                timeout_s = float(self.config.orchestrator.worker_timeout_seconds)
+                report_progress("Running Claude headless worker...")
+                timed_out, cancelled, rc, stdout, stderr = _run_subprocess_cancellable(
+                    [
+                        bin_path,
+                        "--print",
+                        "--output-format",
+                        "text",
+                        "--disable-slash-commands",
+                        "--",
+                        task.prompt,
+                    ],
+                    timeout=timeout_s,
+                    cancel_event=task.cancel_event,
+                )
+                if cancelled or task.cancel_event.is_set():
+                    return ""
+                if timed_out:
+                    raise TimeoutError(f"Claude headless worker timed out after {int(timeout_s)}s")
+                if rc != 0:
+                    raise RuntimeError(
+                        redact_secrets(stderr or stdout or f"claude exited with code {rc}")
+                    )
+                return stdout
+
+            return _run_claude
+
+        if worker_type == "session_relay":
+            def _run_session_relay(
+                task: OrchestratorTask,
+                report_progress: Callable[[str], None],
+            ) -> str:
+                if task.cancel_event.is_set():
+                    return ""
+                report_progress("Routing prompt to session...")
+                try:
+                    sess_res = self.session_watcher.handle(
+                        task.prompt,
+                        source="voice",
+                        cancel_event=task.cancel_event,
+                        on_progress=report_progress,
+                    )
+                except TypeError:
+                    sess_res = self.session_watcher.handle(task.prompt, source="voice")
+                if task.cancel_event.is_set():
+                    return ""
+                msg = str(getattr(sess_res, "message", "") or "").strip()
+                action = str(getattr(sess_res, "action", "") or "").strip()
+                if not getattr(sess_res, "matched", False) or action.endswith("_error"):
+                    raise RuntimeError(redact_secrets(msg or "Session relay failed."))
+                return redact_secrets(msg)
+
+            return _run_session_relay
+
+        return _run_brain_deep
+
+    def _spawn_orchestrator_task(
+        self,
+        decision: RouteDecision,
+        *,
+        source: str = "voice",
+        title: str = "",
+        speak_ack: bool = True,
+    ) -> OrchestratorTask:
+        """Submit a classified task to `self.worker_pool`, update HUD pill, and speak instant ack."""
+        prompt = (decision.cleaned_prompt or "").strip()
+        runner = self._build_worker_runner(decision)
+        task = self.worker_pool.submit(
+            prompt,
+            runner=runner,
+            title=title or prompt,
+            kind=decision.kind,
+            worker_type=decision.worker_type,
+            source=source,
+            repo_key=str(self.work_dir),
+            needs_write_lock=decision.needs_write_lock,
+        )
+        pill = OrchestratorNotifier.format_hud_pill(self.worker_pool)
+        ack = OrchestratorNotifier.format_spawn_ack(task)
+        self._write_chat_output(ack)
+        self._hud("action", f"Perla · {pill}" if pill else "Perla · Worker Spawned", ack[:220])
+        if speak_ack and not self._muted_event.is_set():
+            self._enqueue_speech(ack, record_latency=False, follow_up=False)
+        return task
+
+    def _delegate_background_task(
+        self,
+        prompt: str,
+        kind: str = "general",
+        title: str = "",
+    ) -> dict[str, Any]:
+        """Delegate a heavy task from StandaloneBrain tools into `self.worker_pool`."""
+        clean = (prompt or "").strip()
+        if not clean:
+            return {"ok": False, "status": "invalid", "message": "Prompt is required."}
+        if not self.config.orchestrator.enabled:
+            return {"ok": False, "status": "disabled", "message": "Orchestrator is disabled."}
+        eff_kind = (kind or "general").strip().lower()
+        if eff_kind not in ("general", "coding", "research", "session_relay"):
+            eff_kind = "general"
+        if eff_kind == "coding":
+            worker_type = "claude_headless" if self.backend == "claude" else "agy_headless"
+            needs_write_lock = True
+        elif eff_kind == "session_relay":
+            worker_type = "session_relay"
+            needs_write_lock = False
+        else:
+            worker_type = "brain_deep"
+            needs_write_lock = False
+        decision = RouteDecision(
+            route="delegate_worker",
+            kind=eff_kind,
+            worker_type=worker_type,
+            reason="brain_delegate_tool",
+            cleaned_prompt=clean,
+            needs_write_lock=needs_write_lock,
+        )
+        task = self._spawn_orchestrator_task(
+            decision,
+            source="brain",
+            title=title or clean,
+            speak_ack=False,
+        )
+        return {
+            "ok": True,
+            "task_id": task.task_id,
+            "status": task.status,
+            "title": task.title,
+            "worker_type": task.worker_type,
+            "message": OrchestratorNotifier.format_spawn_ack(task),
+        }
+
+    def _on_worker_task_done(self, task: OrchestratorTask) -> None:
+        """Handle background worker completion: log, gate HUD/TTS, and push Telegram asynchronously."""
+        if self._stop_event.is_set():
+            return
+        data = task.to_dict()
+        log_event(
+            "orchestrator_task_done",
+            task_id=data["task_id"],
+            title=data["title"],
+            kind=data["kind"],
+            worker_type=data["worker_type"],
+            status=data["status"],
+            elapsed_seconds=data["elapsed_seconds"],
+        )
+        if data.get("status") == "cancelled":
+            return
+
+        ctx = self._get_proactive_gate_context()
+        delivery = evaluate_proactive_gate(
+            is_muted=bool(ctx.get("is_muted", False)),
+            mode=str(ctx.get("mode", "normal")),
+            dnd_active=bool(ctx.get("dnd_active", False)),
+            active_app=str(ctx.get("active_app", "")),
+            active_title=str(ctx.get("active_title", "")),
+            mic_busy=bool(ctx.get("mic_busy", False)),
+        )
+
+        if delivery != PROACTIVE_SUPPRESS:
+            pill = OrchestratorNotifier.format_hud_pill(self.worker_pool)
+            status_label = str(data["status"] or "done").title()
+            hud_title = f"Perla · Task #{data['task_id']} {status_label}"
+            if pill:
+                hud_title = f"{hud_title} ({pill})"
+            hud_body = str(data["summary"] or data["error"] or data["title"])
+            self._hud("action", hud_title, hud_body[:220])
+
+        if self.config.orchestrator.speak_completions and delivery == PROACTIVE_SPEAK:
+            speech = OrchestratorNotifier.format_completion_speech(
+                task,
+                mode=self.modes.name,
+            )
+            if speech:
+                self._write_chat_output(speech)
+                self._enqueue_speech(speech, record_latency=False, follow_up=False)
+
+        if self.config.orchestrator.telegram_notifications:
+            bridge = getattr(self, "telegram_bridge", None)
+            if bridge is not None and bridge.is_configured:
+                tg_msg = OrchestratorNotifier.format_telegram_update(task)
+                task_id = data["task_id"]
+
+                def _push_telegram() -> None:
+                    if self._stop_event.is_set():
+                        return
+                    try:
+                        bridge.send_proactive_message(tg_msg)
+                    except Exception as exc:
+                        logger.debug("Orchestrator Telegram notification failed: %s", exc)
+
+                threading.Thread(
+                    target=_push_telegram,
+                    name=f"perla-orch-tg-{task_id}",
+                    daemon=True,
+                ).start()
 
     def switch_backend(self, new_backend: str) -> bool:
         """Switch active backend and reset one-time PTY assistant grounding state."""
@@ -5522,6 +5972,22 @@ class PerlaLivePTY:
                     self._enqueue_speech(msg, record_latency=False)
                 return True
 
+        if (
+            self.config.orchestrator.enabled
+            and getattr(self, "orchestrator_commands", None) is not None
+        ):
+            orch_res = self.orchestrator_commands.handle(text)
+            if orch_res.matched:
+                self._write_chat_output(orch_res.message)
+                pill = OrchestratorNotifier.format_hud_pill(self.worker_pool)
+                hud_title = f"Perla · {pill}" if pill else "Perla · Workers"
+                self._hud("action", hud_title, orch_res.message[:220])
+                if orch_res.message and not self._muted_event.is_set():
+                    spoken_text = self._select_spoken_text(orch_res.message)
+                    if spoken_text:
+                        self._enqueue_speech(spoken_text, record_latency=False)
+                return True
+
         if is_undo_dictation_command(text):
             undo_res = self.dictation.undo_last()
             if undo_res.success:
@@ -5542,6 +6008,18 @@ class PerlaLivePTY:
             self._hud("action", auto_res.title or "Perla · Automations", auto_res.message)
             if auto_res.speak and auto_res.message and not self._muted_event.is_set():
                 self._enqueue_speech(auto_res.message, record_latency=False)
+            return True
+
+        if self.config.orchestrator.enabled and self._is_slow_session_command(text):
+            decision = RouteDecision(
+                route="delegate_worker",
+                kind="session_relay",
+                worker_type="session_relay",
+                reason="session_relay_async",
+                cleaned_prompt=text,
+                needs_write_lock=False,
+            )
+            self._spawn_orchestrator_task(decision, source="voice", speak_ack=True)
             return True
 
         sess_res = self.session_watcher.handle(text, source="voice")
@@ -7219,6 +7697,11 @@ class PerlaLivePTY:
         self._brain_cancel_event.set()
         self._cancel_backchannel()
         self._cancel_hud_reset_timer()
+        if hasattr(self, "worker_pool") and self.worker_pool is not None:
+            try:
+                self.worker_pool.shutdown(timeout=2.0)
+            except Exception:
+                pass
         if hasattr(self, "browser_gate") and hasattr(self.browser_gate, "cancel_pending"):
             try:
                 self.browser_gate.cancel_pending()
