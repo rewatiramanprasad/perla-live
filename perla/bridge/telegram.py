@@ -54,6 +54,7 @@ from perla.bridge.hitl_bridge import (
     ApprovalTicket,
     RemoteApprovalBroker,
 )
+from perla.bridge.remote_control import LaptopControl, TravelMode, parse_travel_command
 from perla.config import BrainConfig, PerlaConfig, load_config, resolve_default_config_path
 from perla.gateway.session_watcher import (
     _UUID_SESSION_ID_RE,
@@ -76,7 +77,6 @@ from perla.tts.text_cleaner import condense_for_speech
 from perla.utils.logging_manager import init_logging, log_event, redact_secrets, shutdown_logging
 from perla.utils.notes_timers import NotesAndTimersManager
 from perla.utils.screen import capture_screen
-from perla.bridge.remote_control import LaptopControl, TravelMode, parse_travel_command
 from perla.utils.subprocess_utils import win_no_window_kwargs
 from perla.vision.documents import (
     build_document_prompt,
