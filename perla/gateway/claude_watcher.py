@@ -62,7 +62,8 @@ def extract_claude_assistant_text(entry: dict[str, Any]) -> tuple[str, str]:
         content = entry.get("content")
 
     is_assistant = rec_type == "assistant" or msg_role == "assistant"
-    if not is_assistant or rec_type in ("user", "system", "summary", "progress"):
+    # Other record types can hold copies of old replies (e.g. `api-request-blob`)
+    if not is_assistant or rec_type not in ("", "assistant", "message"):
         return "", ""
 
     texts: list[str] = []

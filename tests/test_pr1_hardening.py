@@ -168,6 +168,16 @@ def test_claude_watcher_new_sessions_only_locks_newest_top_level_file(tmp_path: 
     assert watcher.poll() == []
 
 
+def test_claude_watcher_ignores_saved_copies_of_old_replies(tmp_path: Path):
+    session = tmp_path / "proj" / "s.jsonl"
+    watcher = ClaudeTranscriptWatcher(projects_dir=tmp_path)
+    reply = {"role": "assistant", "content": [{"type": "text", "text": "hello"}]}
+    _append_jsonl(session, {"type": "assistant", "uuid": "a1", "message": reply})
+    # Claude Code also stores what it sent to the API, which repeats earlier replies
+    _append_jsonl(session, {"type": "api-request-blob", "hash": "h1", "message": reply})
+    assert watcher.poll() == ["hello"]
+
+
 def test_claude_resume_session_id_variants(tmp_path: Path):
     for args, expected in (
         (["--resume", "abc-123"], "abc-123"),
