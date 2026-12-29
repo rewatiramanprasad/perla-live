@@ -20,6 +20,10 @@ os.environ.setdefault("HF_HOME", str(REAL_HOME / ".cache" / "huggingface"))
 os.environ["HOME"] = str(SANDBOX_HOME)
 os.environ["USERPROFILE"] = str(SANDBOX_HOME)
 atexit.register(shutil.rmtree, SANDBOX_HOME, ignore_errors=True)
+# git tells its hooks which repository is being committed. Without this, `git init` and `git config` in a
+# test's temp folder change that repository instead.
+for _git_var in [key for key in os.environ if key.startswith("GIT_")]:
+    del os.environ[_git_var]
 
 # ruff: noqa: E402
 from perla.audio import sherpa_kws
