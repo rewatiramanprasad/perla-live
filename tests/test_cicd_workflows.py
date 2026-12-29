@@ -56,8 +56,7 @@ class TestCIWorkflowContract:
         pr_trigger = triggers["pull_request"]
         assert isinstance(pr_trigger, dict)
         assert pr_trigger.get("branches") == ["main"]
-        # GitHub's default types (opened, synchronize, reopened) run checks BEFORE merge
-        assert "closed" not in (pr_trigger.get("types") or [])
+        assert pr_trigger.get("types") == ["closed"]
 
         concurrency = wf.get("concurrency")
         assert isinstance(concurrency, dict)
@@ -66,21 +65,33 @@ class TestCIWorkflowContract:
 
         assert wf.get("permissions") == {"contents": "read"}
 
-    def test_ci_every_job_runs_before_merge_on_the_default_pr_checkout(self):
+    def test_ci_every_job_guards_merged_pr_and_checks_out_merge_commit(self):
         _, wf = _load_workflow(CI_WORKFLOW)
         jobs = wf.get("jobs", {})
         assert set(jobs.keys()) >= {"lint-and-test", "swift-helpers", "build-package"}
 
         for job_name, job in jobs.items():
-            assert "if" not in job, f"Job {job_name!r} must not be skipped on open PRs"
+            job_if = str(job.get("if", ""))
+            assert "github.event.pull_request.merged == true" in job_if, (
+                f"Job {job_name!r} must guard execution on merged PRs"
+            )
+            assert "github.event_name == 'workflow_dispatch'" in job_if, (
+                f"Job {job_name!r} must allow manual workflow_dispatch execution"
+            )
+
             checkout_steps = [
                 step
                 for step in job.get("steps", [])
                 if isinstance(step, dict) and str(step.get("uses", "")).startswith("actions/checkout@")
             ]
             assert len(checkout_steps) == 1, f"Job {job_name!r} must have an actions/checkout step"
-            # Default ref is the PR merged into main; merge_commit_sha can be stale before merge
-            assert "ref" not in (checkout_steps[0].get("with") or {})
+            checkout_ref = str(checkout_steps[0].get("with", {}).get("ref", ""))
+            assert "github.event.pull_request.merge_commit_sha" in checkout_ref, (
+                f"Job {job_name!r} checkout must use merge_commit_sha for merged PRs"
+            )
+            assert "github.sha" in checkout_ref, (
+                f"Job {job_name!r} checkout must fallback to github.sha for workflow_dispatch"
+            )
 
     def test_ci_lint_and_test_matrix_and_commands(self):
         _, wf = _load_workflow(CI_WORKFLOW)
@@ -178,5 +189,5 @@ class TestWorkflowSecurityAndDocs:
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
         assert "https://github.com/rewatiramanprasad/perla-live/actions/workflows/ci.yml/badge.svg" in readme
         assert "### CI/CD" in readme
-        assert "every PR to `main`, before merge" in readme
+        assert "merged PRs to `main`" in readme
         assert "git tag v1.0.0 && git push origin v1.0.0" in readme
