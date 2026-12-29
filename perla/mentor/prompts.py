@@ -248,16 +248,28 @@ def parse_and_strip_mentor_eval(text: str) -> tuple[str, Optional[dict[str, Any]
     Guarantees that raw ``[MENTOR_EVAL: ...]`` metadata is NEVER left in visible or spoken text,
     even if the trailing JSON is malformed or truncated mid-stream.
     """
+    cleaned, obj = parse_and_strip_trailer(text, "MENTOR_EVAL")
+    if obj is not None:
+        # Reject Python bool ratings / self_confidence (isinstance(True, int) pitfall!)
+        for key in ("rating", "self_confidence"):
+            if isinstance(obj.get(key), bool):
+                obj.pop(key)
+    return cleaned, obj
+
+
+def parse_and_strip_trailer(text: str, tag: str) -> tuple[str, Optional[dict[str, Any]]]:
+    """Parse and strip any ``[<tag>: {...}]`` block(s), even malformed or truncated ones."""
     if not text:
         return "", None
 
+    tag_start_re = re.compile(rf"\[\s*{tag}\s*:", re.IGNORECASE)
     parsed_eval: Optional[dict[str, Any]] = None
     out_parts: list[str] = []
     pos = 0
     n = len(text)
 
     while pos < n:
-        match = _EVAL_TAG_START_RE.search(text, pos)
+        match = tag_start_re.search(text, pos)
         if match is None:
             out_parts.append(text[pos:])
             break
@@ -318,11 +330,6 @@ def parse_and_strip_mentor_eval(text: str) -> tuple[str, Optional[dict[str, Any]
             try:
                 obj = json.loads(json_str)
                 if isinstance(obj, dict):
-                    # Reject Python bool ratings / self_confidence (isinstance(True, int) pitfall!)
-                    if isinstance(obj.get("rating"), bool):
-                        obj.pop("rating", None)
-                    if isinstance(obj.get("self_confidence"), bool):
-                        obj.pop("self_confidence", None)
                     parsed_eval = obj
             except json.JSONDecodeError:
                 pass
@@ -341,8 +348,8 @@ def parse_and_strip_mentor_eval(text: str) -> tuple[str, Optional[dict[str, Any]
         pos = end_idx
 
     cleaned = "".join(out_parts)
-    # Also strip any stray bare [MENTOR_EVAL... fragment without a colon
-    cleaned = re.sub(r"\[\s*MENTOR_EVAL\b[^\]]*\]?", "", cleaned, flags=re.IGNORECASE)
+    # Also strip any stray bare [<tag>... fragment without a colon
+    cleaned = re.sub(rf"\[\s*{tag}\b[^\]]*\]?", "", cleaned, flags=re.IGNORECASE)
     # Collapse stray trailing spaces before newlines & excessive blank lines WITHOUT collapsing code indentation
     cleaned = re.sub(r"[ \t]+\n", "\n", cleaned)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
