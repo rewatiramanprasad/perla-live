@@ -18,6 +18,7 @@ from perla.mentor.prompts import (
     parse_and_strip_mentor_eval,
 )
 from perla.mentor.store import MentorStore
+from perla.utils.logging_manager import log_event
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +93,20 @@ _SKIP_DRILL_CARD_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Spoken self-rating, matched only right after Perla has asked for one
+_SELF_RATING_RE = re.compile(
+    r"^(?:perla\s*,?\s*)?(?:rating\s+)?"
+    r"(?:(?P<r1>again|1|one)|(?P<r2>hard|mushkil|2|two)|(?P<r3>good|3|three)"
+    r"|(?P<r4>easy|a+sa+n|4|four))"
+    r"(?:\s+(?:tha|thi|hai|rating))?$",
+    re.IGNORECASE,
+)
+
+SELF_RATING_PROMPT = (
+    "Agar yeh tumhara jawab tha, toh rating bolo: again, hard, good ya easy, tabhi save hoga. "
+    "Warna ab apna jawab do."
+)
+
 _CODE_ROAST_RE = re.compile(
     r"^(?:hey\s+perla\s*,?\s*|perla\s*,?\s*|please\s+)?"
     r"(?:"
@@ -120,6 +135,7 @@ class DrillSession:
     card_started_mono: float = field(default_factory=time.monotonic)
     results: list[dict[str, Any]] = field(default_factory=list)
     active: bool = True
+    awaiting_self_rating: bool = False
 
     @property
     def total_cards(self) -> int:
@@ -377,6 +393,7 @@ class MentorManager:
                 }
             self._drill.index += 1
             self._drill.hints_used = 0
+            self._drill.awaiting_self_rating = False
             self._drill.card_started_mono = time.monotonic()
             self._pending_drill_followup = None
             if self._drill.index < self._drill.total_cards:
@@ -470,6 +487,7 @@ class MentorManager:
 
             self._drill.index += 1
             self._drill.hints_used = 0
+            self._drill.awaiting_self_rating = False
             self._drill.card_started_mono = time.monotonic()
 
             if self._drill.index < self._drill.total_cards:
@@ -539,6 +557,75 @@ class MentorManager:
             + (f" Yaad rakhne ka trick: {last_trick}" if last_trick else "")
             + root_gap_note
         )
+
+    def build_agent_drill_context(self) -> str:
+        """One-line grading brief for external CLI agents, which never see the spoken question."""
+        card = self.current_drill_card()
+        if card is None:
+            return ""
+        expected = card.get("expected_points") or []
+        points = expected if isinstance(expected, str) else "; ".join(str(p) for p in expected)
+        brief = (
+            f"[Active Drill Card #{card['id']}: Question: {card.get('prompt', '')} "
+            f"Expected points: {points} Hints used: {card['hints_used']}. "
+            "The learner's message follows. If it attempts an answer, give short feedback and end "
+            'with exactly [MENTOR_EVAL: {"rating": 3, "missing": [], "weak_pattern": ""}] where '
+            "rating is 1=Again, 2=Hard, 3=Good, 4=Easy. Do not ask the next card's question.]"
+        )
+        return " ".join(brief.split())
+
+    def finish_drill_turn(
+        self,
+        raw_reply: str,
+        *,
+        card_id: Optional[int] = None,
+    ) -> tuple[str, str, bool]:
+        """Save the grade in a drill reply, or ask the learner to rate it themselves.
+
+        Returns ``(cleaned_reply, followup, drill_completed)``. Pass the ``card_id`` that was
+        active when the turn began so a late reply can never grade a different card.
+        """
+        with self._lock:
+            card = self._drill.current_card if (self._drill and self._drill.active) else None
+            already_graded = self._pending_drill_followup is not None
+            stale = card is not None and card_id is not None and int(card["id"]) != int(card_id)
+            if already_graded or stale or card is None:
+                cleaned, _eval = parse_and_strip_mentor_eval(raw_reply)
+            else:
+                cleaned, _eval = self.apply_eval_trailer_if_active(raw_reply)
+            followup, completed = self.consume_pending_drill_turn()
+            if not followup and card is not None and not stale:
+                followup = self.request_self_rating()
+            return cleaned, followup, completed
+
+    def request_self_rating(self) -> str:
+        """Arm spoken self-rating for the active card; returns the question to speak."""
+        with self._lock:
+            if self._drill is None or not self._drill.active or self._drill.current_card is None:
+                return ""
+            self._drill.awaiting_self_rating = True
+            card_id = self._drill.current_card["id"]
+        log_event("mentor_drill_rating_missing", level="WARNING", card_id=card_id)
+        return SELF_RATING_PROMPT
+
+    def handle_self_rating(
+        self,
+        text: str,
+        *,
+        now: Optional[datetime] = None,
+    ) -> Optional[tuple[str, bool]]:
+        """Save a spoken rating if one was requested; returns ``(message, completed)`` or None."""
+        match = _SELF_RATING_RE.match((text or "").strip(" .,!?"))
+        if match is None:
+            return None
+        with self._lock:
+            if self._drill is None or not self._drill.awaiting_self_rating:
+                return None
+            rating = next(i for i in (1, 2, 3, 4) if match.group(f"r{i}"))
+            res = self.evaluate_drill_turn(rating, now=now)
+            # The caller speaks this message now, so it must not replay on the next turn
+            self._pending_drill_followup = None
+        return str(res["message"]), bool(res["completed"])
 
     def stop_drill(self) -> dict[str, Any]:
         with self._lock:
@@ -676,6 +763,11 @@ class MentorManager:
         cleaned = (text or "").strip(" .,!?")
         if not cleaned:
             return False, "", None
+
+        # 0. Self-rating Perla just asked for
+        rated = self.handle_self_rating(cleaned, now=now)
+        if rated is not None:
+            return True, rated[0], "normal" if rated[1] else None
 
         # 1. Stop active drill
         if _STOP_DRILL_RE.match(cleaned):

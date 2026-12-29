@@ -518,6 +518,11 @@ _USER_SHORT_REPLIES = {
     "approved",
     "abort",
     "deny",
+    # Drill self-ratings: Perla has just spoken these words herself
+    "again",
+    "hard",
+    "good",
+    "easy",
 }
 
 
@@ -5026,6 +5031,12 @@ class PerlaLivePTY:
             with self._inflight_lock:
                 return my_gen == self._inflight_gen
 
+        drill_card = (
+            self.mentor.current_drill_card()
+            if self.mentor is not None and self.modes.name == "drill"
+            else None
+        )
+
         composite_cancel = _CompositeCancelEvent(
             turn_cancel,
             parent_cancel=self._barge_in_event,
@@ -5044,12 +5055,32 @@ class PerlaLivePTY:
             turn_end_emitted = False
             streamed_clauses: list[str] = []
             fallback_triggered = False
+            eval_filter = MentorEvalStreamFilter()
+
+            def _finish_drill(raw_reply: str) -> str:
+                """Save the drill grade (or ask for one) and speak what comes next."""
+                if drill_card is None:
+                    return parse_and_strip_mentor_eval(raw_reply)[0]
+                try:
+                    cleaned, followup, completed = self.mentor.finish_drill_turn(
+                        raw_reply, card_id=int(drill_card["id"])
+                    )
+                except Exception as exc:
+                    logger.exception("Drill answer could not be saved: %s", exc)
+                    cleaned = parse_and_strip_mentor_eval(raw_reply)[0]
+                    followup, completed = self.mentor.request_self_rating(), False
+                if followup and not self._muted_event.is_set():
+                    self._put_speak_queue(("__clause__", followup))
+                if completed and self.modes.name == "drill":
+                    self.set_voice_mode("normal", announce=False)
+                return f"{cleaned}\n\n{followup}".strip() if followup else cleaned
 
             def _on_clause(clause: str) -> None:
                 nonlocal first_clause_seen, first_clause_ts
                 if composite_cancel.is_set() or not _is_current():
                     return
-                clean_clause = (clause or "").strip()
+                # Grading metadata may be split across clauses; never speak any of it
+                clean_clause = eval_filter.feed(clause or "").strip()
                 if not clean_clause:
                     return
                 streamed_clauses.append(clean_clause)
@@ -5095,6 +5126,7 @@ class PerlaLivePTY:
                             "FastAgyVoiceBrain ended with error after partial clauses (%s); skipping PTY fallback",
                             res.error or "stream_error",
                         )
+                        _finish_drill(res.text or " ".join(streamed_clauses))
                         if not turn_end_emitted and not composite_cancel.is_set():
                             turn_end_emitted = True
                             self._put_speak_queue(("__turn_end__", ""))
@@ -5114,14 +5146,17 @@ class PerlaLivePTY:
                     self._reset_turn_timing()
                     return
 
-                final_text = (res.text or " ".join(streamed_clauses)).strip()
-                if final_text and not composite_cancel.is_set() and _is_current():
-                    self._last_written_reply = final_text
+                raw_final = (res.text or " ".join(streamed_clauses)).strip()
+                final_text = parse_and_strip_mentor_eval(raw_final)[0]
+                if raw_final and not composite_cancel.is_set() and _is_current():
                     if not first_clause_seen and not self._muted_event.is_set():
                         first_clause_seen = True
                         first_clause_ts = time.monotonic()
                         self._clear_inflight_query(gen=my_gen)
-                        self._put_speak_queue(("__clause__", final_text))
+                        if final_text:
+                            self._put_speak_queue(("__clause__", final_text))
+                    final_text = _finish_drill(raw_final)
+                    self._last_written_reply = final_text
                     self._hud(
                         "action" if self._speaker_muted_event.is_set() else "speaking",
                         "Perla" if self._speaker_muted_event.is_set() else "Perla · Speaking",
@@ -5452,7 +5487,10 @@ class PerlaLivePTY:
                 mode=self.modes.name,
                 query=text,
             ):
-                mentor_ctx = self.mentor.build_mentor_context_snippet(query=text, limit=2)
+                if self.modes.name == "drill" and self.mentor.is_drill_active:
+                    mentor_ctx = self.mentor.build_agent_drill_context()
+                else:
+                    mentor_ctx = self.mentor.build_mentor_context_snippet(query=text, limit=2)
                 if mentor_ctx:
                     outgoing = f"{mentor_ctx} {outgoing}"
             if self.config.memory.enabled and self.config.memory.auto_inject:
@@ -7596,8 +7634,11 @@ class PerlaLivePTY:
         final_content = content
         drill_completed = False
         if self.mentor is not None and self.mentor.is_drill_active:
-            cleaned, _eval_obj = self.mentor.apply_eval_trailer_if_active(content)
-            followup, drill_completed = self.mentor.consume_pending_drill_turn()
+            if self.modes.name == "drill":
+                cleaned, followup, drill_completed = self.mentor.finish_drill_turn(content)
+            else:
+                cleaned, _eval_obj = self.mentor.apply_eval_trailer_if_active(content)
+                followup, drill_completed = self.mentor.consume_pending_drill_turn()
             final_content = f"{cleaned} {followup}".strip() if followup else cleaned
         elif "MENTOR_EVAL" in content.upper():
             final_content, _eval_obj = parse_and_strip_mentor_eval(content)
@@ -8007,6 +8048,17 @@ class PerlaLivePTY:
                 if not self._muted_event.is_set():
                     self._enqueue_speech(msg, record_latency=False)
                 return True
+
+        # Before other matchers: "easy" is also a backend alias
+        rated = self.mentor.handle_self_rating(text) if self.mentor is not None else None
+        if rated is not None:
+            rated_msg, drill_done = rated
+            if drill_done:
+                self.set_voice_mode("normal", announce=False)
+            self._hud("action", "Perla · Senior SWE Mentor", rated_msg[:220])
+            if not self._muted_event.is_set():
+                self._enqueue_speech(rated_msg, record_latency=False)
+            return True
 
         if (
             self.config.orchestrator.enabled

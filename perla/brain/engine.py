@@ -245,6 +245,7 @@ class StandaloneBrain:
             )
 
         eff_mentor_context = (mentor_context or "").strip()
+        grading_drill = False
         if not eff_mentor_context and self.mentor is not None and strip_mentor_eval:
             inferred_mode = (mode or "").strip().lower()
             if not inferred_mode:
@@ -257,6 +258,7 @@ class StandaloneBrain:
                     eff_mentor_context = self.mentor.build_drill_prompt(
                         include_eval_trailer=True,
                     )
+                    grading_drill = True
                 elif inferred_mode == "study" and hasattr(self.mentor, "build_study_prompt"):
                     eff_mentor_context = self.mentor.build_study_prompt(query=clean_user)
                 elif self.mentor.should_inject_context(mode=inferred_mode, query=clean_user):
@@ -655,6 +657,15 @@ class StandaloneBrain:
                         if drill_followup and drill_followup not in full_text:
                             full_text = f"{full_text}\n\n{drill_followup}".strip() if full_text else drill_followup
                 cancelled_now = bool(cancel_event is not None and cancel_event.is_set())
+                if (
+                    grading_drill
+                    and not drill_followup
+                    and not cancelled_now
+                    and hasattr(self.mentor, "request_self_rating")
+                ):
+                    drill_followup = self.mentor.request_self_rating()
+                    if drill_followup:
+                        full_text = f"{full_text}\n\n{drill_followup}".strip()
                 if save_to_session and full_text and not cancelled_now:
                     self.session.append_turn(clean_user, full_text)
 
