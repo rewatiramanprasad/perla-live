@@ -2,11 +2,26 @@
 
 from __future__ import annotations
 
+import atexit
+import os
+import shutil
+import tempfile
 from pathlib import Path
 from typing import Any, Optional
 
 import pytest
 
+# Sandbox the home directory BEFORE importing perla: many modules freeze `Path.home() / ".perla"`
+# at import time, so patching it per test is too late to protect the developer's real data.
+REAL_HOME = Path.home()
+SANDBOX_HOME = Path(tempfile.mkdtemp(prefix="perla-test-home-")).resolve()
+# Keep opt-in `live` tests on the already-downloaded model cache.
+os.environ.setdefault("HF_HOME", str(REAL_HOME / ".cache" / "huggingface"))
+os.environ["HOME"] = str(SANDBOX_HOME)
+os.environ["USERPROFILE"] = str(SANDBOX_HOME)
+atexit.register(shutil.rmtree, SANDBOX_HOME, ignore_errors=True)
+
+# ruff: noqa: E402
 from perla.audio import sherpa_kws
 from perla.brain import providers as brain_providers
 from perla.brain import session as brain_session
@@ -21,7 +36,7 @@ from perla.utils import latency as latency_mod
 from perla.utils import logging_manager
 from perla.utils import model_provisioner as model_provisioner_mod
 
-# Capture real user ~/.perla telemetry targets once at import time (before any test monkeypatches Path.home)
+# Capture default ~/.perla telemetry targets (inside SANDBOX_HOME) before any test monkeypatches Path.home
 _REAL_PERLA_DIR = (Path.home() / ".perla").resolve(strict=False)
 _REAL_LOG_DIR = (_REAL_PERLA_DIR / "logs").resolve(strict=False)
 _REAL_SAVINGS_PATH = (_REAL_PERLA_DIR / "savings_stats.json").resolve(strict=False)
