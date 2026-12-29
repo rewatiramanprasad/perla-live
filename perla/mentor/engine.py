@@ -148,6 +148,15 @@ class DrillSession:
         return self.cards[self.index]
 
 
+_DRILL_CARD_IN_PROMPT_RE = re.compile(r"\[Active Drill Card #(\d+):")
+
+
+def drill_card_id_in_prompt(prompt: str) -> Optional[int]:
+    """Return the card a prompt was sent for (see `build_agent_drill_context`), if any."""
+    match = _DRILL_CARD_IN_PROMPT_RE.search(prompt or "")
+    return int(match.group(1)) if match else None
+
+
 class MentorManager:
     """Orchestrates Senior SWE Mentor persistence, compact prompts, reflexes, and Voice Drill."""
 

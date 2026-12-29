@@ -40,6 +40,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     # engine
     "DrillSession": ("perla.mentor.engine", "DrillSession"),
     "MentorManager": ("perla.mentor.engine", "MentorManager"),
+    "drill_card_id_in_prompt": ("perla.mentor.engine", "drill_card_id_in_prompt"),
     # telegram_quiz
     "ActiveQuizState": ("perla.mentor.telegram_quiz", "ActiveQuizState"),
     "TelegramQuizSession": ("perla.mentor.telegram_quiz", "TelegramQuizSession"),
@@ -120,6 +121,7 @@ __all__ = [
     "format_interval_label",
     "format_weakness_radar_message",
     "next_interval_days",
+    "drill_card_id_in_prompt",
     "parse_and_strip_mentor_eval",
     "pillar_slug",
     "prepare_code_roast",

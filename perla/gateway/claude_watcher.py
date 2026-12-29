@@ -6,13 +6,16 @@ import hashlib
 import json
 import logging
 import re
+import time
 from collections import deque
+from datetime import datetime
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_CLAUDE_PROJECTS_DIR = Path.home() / ".claude" / "projects"
+DEFAULT_CLAUDE_SESSIONS_DIR = Path.home() / ".claude" / "sessions"
 
 _SYSTEM_WRAPPER_RE = re.compile(
     r"<(?:system-reminder|command-message|command-name|command-args|local-command-stdout)[^>]*>.*?"
@@ -34,6 +37,38 @@ def snapshot_claude_session_files(projects_dir: Optional[str | Path] = None) -> 
         return frozenset(fp for fp in root.rglob("*.jsonl") if fp.is_file())
     except OSError:
         return frozenset()
+
+
+def claude_session_id_for_pid(
+    pid: Optional[int],
+    *,
+    sessions_dir: Optional[str | Path] = None,
+    not_before: float = 0.0,
+) -> Optional[str]:
+    """Return the chat a running Claude process is on now, or None if it can't be told.
+
+    Claude Code keeps `~/.claude/sessions/<pid>.json` up to date across `/resume` and `/clear`.
+    A file last written before `not_before` belongs to an older process that had the same pid.
+    """
+    if not pid:
+        return None
+    root = Path(sessions_dir).expanduser() if sessions_dir is not None else DEFAULT_CLAUDE_SESSIONS_DIR
+    fp = root / f"{int(pid)}.json"
+    try:
+        if fp.stat().st_mtime < not_before:
+            return None
+        data = json.loads(fp.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    session_id = data.get("sessionId") if isinstance(data, dict) else None
+    return (session_id.strip() or None) if isinstance(session_id, str) else None
+
+
+def _record_epoch(entry: dict[str, Any]) -> Optional[float]:
+    try:
+        return datetime.fromisoformat(str(entry.get("timestamp")).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
 
 
 def extract_claude_assistant_text(entry: dict[str, Any]) -> tuple[str, str]:
@@ -140,6 +175,19 @@ def extract_claude_user_prompt(entry: dict[str, Any]) -> str:
     return _SYSTEM_WRAPPER_RE.sub("", raw_text).strip()
 
 
+def extract_claude_queued_prompt(entry: dict[str, Any]) -> str:
+    """Return a prompt sent while Claude was busy, which is recorded as an attachment, not a `user` turn."""
+    if not isinstance(entry, dict) or entry.get("type") != "attachment" or entry.get("isSidechain") is True:
+        return ""
+    attachment = entry.get("attachment")
+    if not isinstance(attachment, dict) or attachment.get("type") != "queued_command":
+        return ""
+    prompt = attachment.get("prompt")
+    if attachment.get("commandMode") != "prompt" or not isinstance(prompt, str):
+        return ""
+    return prompt.strip()
+
+
 def is_claude_turn_end(entry: dict[str, Any]) -> bool:
     """True for records that close a Claude Code turn (final assistant text or `turn_duration` marker)."""
     if not isinstance(entry, dict):
@@ -167,6 +215,8 @@ class ClaudeTranscriptWatcher:
         session_id: Optional[str] = None,
         new_sessions_only: bool = False,
         preexisting_files: Optional[Iterable[Path]] = None,
+        live_session_id: Optional[Callable[[], Optional[str]]] = None,
+        ignore_before: float = 0.0,
     ) -> None:
         self.projects_dir = (
             Path(projects_dir).expanduser()
@@ -182,6 +232,12 @@ class ClaudeTranscriptWatcher:
         self.session_id = (session_id or "").strip() or None
         self.new_sessions_only = bool(new_sessions_only)
         self._locked_file: Optional[Path] = None
+        # `live_session_id` reports the chat Perla's own Claude process is on. Once known it wins
+        # over the rules above. Records older than `_ignore_before` were not written for Perla.
+        self._live_session_id = live_session_id
+        self._live_id: Optional[str] = None
+        self._ignore_before = float(ignore_before)
+        self._last_checked_at = 0.0
         if preexisting_files is not None:
             self._preexisting: frozenset[Path] = frozenset(preexisting_files)
             # Only seek pre-existing sessions to EOF; brand-new sessions created after
@@ -212,6 +268,8 @@ class ClaudeTranscriptWatcher:
 
     def _accepts(self, fp: Path) -> bool:
         """Return True if `fp` belongs to the session(s) this watcher is scoped to."""
+        if self._live_id is not None:
+            return fp.parent.parent == self.projects_dir and fp.stem == self._live_id
         if self.session_id is None and not self.new_sessions_only:
             return True
         # Only top-level `<project>/<session>.jsonl` files; skip subagent transcripts
@@ -225,6 +283,25 @@ class ClaudeTranscriptWatcher:
             return False
         self._locked_file = fp
         return True
+
+    def _refresh_live_session(self) -> None:
+        """Move to the chat Claude is on now; keep the current one if that can't be read."""
+        if self._live_session_id is None:
+            return
+        checked_at = time.time()
+        current = self._live_session_id()
+        if current and current != self._live_id:
+            if self._live_id is not None:
+                # Until the last check this chat was not Perla's, so skip what it said before then
+                self._ignore_before = max(self._ignore_before, self._last_checked_at)
+            self._live_id = current
+        self._last_checked_at = checked_at
+
+    def _is_too_old(self, entry: dict[str, Any]) -> bool:
+        if self._live_id is None:
+            return False
+        written_at = _record_epoch(entry)
+        return written_at is not None and written_at < self._ignore_before
 
     def _remember_seen(self, key: str) -> bool:
         """Return True if `key` is new (and record it), False if already seen."""
@@ -250,6 +327,7 @@ class ClaudeTranscriptWatcher:
         """
         if not self.projects_dir.is_dir():
             return []
+        self._refresh_live_session()
 
         results: list[tuple[Path, dict[str, Any], str]] = []
         try:
@@ -265,14 +343,13 @@ class ClaudeTranscriptWatcher:
 
         raw_candidates.sort(key=_mtime_desc)
         candidates = [fp for fp in raw_candidates if self._accepts(fp)]
-        candidates_set = set(candidates)
-        # Prune deleted session files so _offsets never grows unboundedly over long uptime
-        for stale in [p for p in self._offsets if p not in candidates_set]:
+        # Prune deleted session files so _offsets never grows unboundedly over long uptime.
+        # Other chats keep their offset, so resuming one never re-reads its whole history.
+        existing = set(raw_candidates)
+        for stale in [p for p in self._offsets if p not in existing]:
             self._offsets.pop(stale, None)
 
         for fp in candidates:
-            if fp not in candidates_set:
-                continue
             try:
                 size = fp.stat().st_size
             except OSError:
@@ -304,7 +381,7 @@ class ClaudeTranscriptWatcher:
                             entry = json.loads(line)
                         except json.JSONDecodeError:
                             continue
-                        if not isinstance(entry, dict):
+                        if not isinstance(entry, dict) or self._is_too_old(entry):
                             continue
                         dedupe_id, text = extract_claude_assistant_text(entry)
                         if not (text and dedupe_id and self._remember_seen(dedupe_id)):

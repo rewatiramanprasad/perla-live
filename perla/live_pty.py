@@ -100,8 +100,15 @@ from perla.dictation import (
     TextInjector,
     is_undo_dictation_command,
 )
+from perla.gateway.agy_session import (
+    agy_conversation_id_for_pid,
+    agy_offset_since,
+    agy_transcript_path,
+)
 from perla.gateway.claude_watcher import (
     ClaudeTranscriptWatcher,
+    claude_session_id_for_pid,
+    extract_claude_queued_prompt,
     extract_claude_user_prompt,
     is_claude_turn_end,
     snapshot_claude_session_files,
@@ -116,6 +123,7 @@ from perla.mentor import (
     MentorVaultSync,
     TelegramQuizSession,
     WorkFrictionWatcher,
+    drill_card_id_in_prompt,
     parse_and_strip_mentor_eval,
 )
 from perla.orchestrator import (
@@ -322,6 +330,10 @@ def _strip_agy_conversation_args(extra_args: list[Any]) -> list[str]:
         cleaned.append(args[i])
         i += 1
     return cleaned
+
+
+# How often to check whether the user moved `agy` to another chat (each check runs `lsof`)
+_AGY_CHAT_CHECK_SEC = 2.0
 
 
 def _discover_latest_agy_transcript(since_epoch: float = 0.0) -> Optional[Path]:
@@ -5818,22 +5830,30 @@ class PerlaLivePTY:
         if self._transcript_path is not None:
             return self._transcript_path
         if self.conversation_id:
-            return (
-                Path.home()
-                / ".gemini/antigravity-cli/brain"
-                / self.conversation_id
-                / ".system_generated/logs/transcript.jsonl"
-            )
+            return agy_transcript_path(self.conversation_id)
         discovered = _discover_latest_agy_transcript(since_epoch=getattr(self, "_started_epoch", 0.0))
         if discovered is not None:
-            self._transcript_path = discovered
-            sw = getattr(self, "session_watcher", None)
-            if sw is not None:
-                try:
-                    sw.set_live_agy_conversation_id(discovered.parent.parent.parent.name)
-                except Exception:
-                    pass
+            self._use_agy_transcript(discovered)
         return discovered
+
+    def _use_agy_transcript(self, transcript: Path) -> None:
+        self._transcript_path = transcript
+        sw = getattr(self, "session_watcher", None)
+        if sw is not None:
+            try:
+                sw.set_live_agy_conversation_id(transcript.parents[2].name)
+            except Exception:
+                pass
+
+    def _cli_pid(self) -> Optional[int]:
+        """Return the pid of the `agy`/`claude` process Perla launched."""
+        return self._child_pid or getattr(self._win_pty, "pid", None)
+
+    def _live_agy_transcript_path(self) -> Optional[Path]:
+        """Return the transcript of the chat Perla's own `agy` has open, or None if unknown."""
+        current = self._transcript_path.parents[2].name if self._transcript_path else None
+        chat_id = agy_conversation_id_for_pid(self._cli_pid(), current=current)
+        return agy_transcript_path(chat_id) if chat_id else None
 
     def _is_agy_pty_active(self) -> bool:
         if self.is_standalone or self.backend not in ("agy", "claude") or self._stop_event.is_set():
@@ -7647,15 +7667,29 @@ class PerlaLivePTY:
             _close_turn_stream(aborted=True)
             prefetch_pool.shutdown(wait=True, cancel_futures=True)
 
-    def _process_pty_assistant_reply(self, content: str) -> None:
-        """Apply active Voice Drill [MENTOR_EVAL] progression and queue PTY assistant speech."""
+    def _process_pty_assistant_reply(
+        self,
+        content: str,
+        *,
+        grade_drill: bool = True,
+        drill_card_id: Optional[int] = None,
+    ) -> None:
+        """Apply active Voice Drill [MENTOR_EVAL] progression and queue PTY assistant speech.
+
+        Pass `grade_drill=False` for text that is not the reply to a drill answer.
+        """
         self._cancel_backchannel()
         self._clear_inflight_query()
         final_content = content
         drill_completed = False
         if self.mentor is not None and self.mentor.is_drill_active:
-            if self.modes.name == "drill":
-                cleaned, followup, drill_completed = self.mentor.finish_drill_turn(content)
+            if self.modes.name == "drill" and not grade_drill:
+                cleaned, _eval_obj = parse_and_strip_mentor_eval(content)
+                followup = ""
+            elif self.modes.name == "drill":
+                cleaned, followup, drill_completed = self.mentor.finish_drill_turn(
+                    content, card_id=drill_card_id
+                )
             else:
                 cleaned, _eval_obj = self.mentor.apply_eval_trailer_if_active(content)
                 followup, drill_completed = self.mentor.consume_pending_drill_turn()
@@ -7671,13 +7705,24 @@ class PerlaLivePTY:
         if drill_completed and self.modes.name == "drill":
             self.set_voice_mode("normal", announce=False)
 
+    def _speak_turn_reply(self, content: str, card_id: Optional[int], *, is_final: bool) -> None:
+        """Speak one reply of a turn, grading it only if the turn answered drill card `card_id`."""
+        # Text between tool calls is not the final reply, so a missing grade is normal there
+        has_grade = "MENTOR_EVAL" in content.upper()
+        self._process_pty_assistant_reply(
+            content,
+            grade_drill=card_id is not None and (has_grade or is_final),
+            drill_card_id=card_id,
+        )
+
     def _transcript_watcher(self) -> None:
         """Tail `agy` transcript.jsonl or `claude` session JSONL from EOF and queue new replies for TTS."""
         if self.is_standalone:
             return
 
         if self.backend == "claude":
-            # Only follow Perla's own Claude session, never other open Claude Code sessions
+            # Only follow Perla's own Claude session, never other open Claude Code sessions.
+            # The user can move it to another chat with /resume or /clear, so ask on every poll.
             pinned_id = _claude_resume_session_id(self.config)
             use_continue = pinned_id is None and _claude_uses_continue(self.config)
             preexisting = getattr(self, "_claude_preexisting_files", None)
@@ -7685,15 +7730,23 @@ class PerlaLivePTY:
                 session_id=pinned_id,
                 new_sessions_only=(pinned_id is None and not use_continue),
                 preexisting_files=preexisting,
+                live_session_id=lambda: claude_session_id_for_pid(
+                    self._cli_pid(),
+                    not_before=self._started_epoch,
+                ),
+                ignore_before=self._started_epoch,
             )
             # Per session file: whether the latest user turn is a remote [Telegram] turn,
             # and the newest assistant text seen in that remote turn.
             turn_is_remote: dict[Path, bool] = {}
             remote_reply_text: dict[Path, str] = {}
+            # Drill card the latest user turn answered; None for any other turn
+            turn_card: dict[Path, Optional[int]] = {}
             while not self._stop_event.is_set():
                 for fp, entry, content in watcher.poll_records():
                     prompt = extract_claude_user_prompt(entry)
                     if prompt:
+                        turn_card[fp] = drill_card_id_in_prompt(prompt)
                         turn_is_remote[fp] = "[Telegram]" in prompt
                         remote_reply_text.pop(fp, None)
                         if not turn_is_remote[fp]:
@@ -7712,32 +7765,53 @@ class PerlaLivePTY:
                                     self._remote_reply_active = False
                                     self._remote_reply_event.set()
                         continue
+                    queued_card = drill_card_id_in_prompt(extract_claude_queued_prompt(entry))
+                    if queued_card is not None:
+                        turn_card[fp] = queued_card
                     if not content:
                         continue
                     with self._inflight_lock:
                         in_cancel_grace = time.monotonic() < self._pty_cancel_grace_until
                     if in_cancel_grace:
                         continue
-                    self._process_pty_assistant_reply(content)
+                    self._speak_turn_reply(
+                        content, turn_card.get(fp), is_final=is_claude_turn_end(entry)
+                    )
                 time.sleep(0.25)
             return
 
         if getattr(self, "_started_epoch", 0.0) <= 0.0:
             self._started_epoch = time.time() - 2.0
-        transcript = self._resolve_agy_transcript_path()
-        # Wait lazily for brand-new unpinned `agy` sessions to create their first transcript.jsonl
-        while transcript is None and not self._stop_event.is_set():
-            time.sleep(0.5)
-            transcript = self._resolve_agy_transcript_path()
-        if transcript is None:
-            return
-        # Start from end of existing transcript so we don't speak old history
-        pos = transcript.stat().st_size if transcript.exists() else 0
+        transcript: Optional[Path] = None
+        pos = 0
+        next_chat_check = 0.0
+        # Whatever a chat said before this moment was not said to Perla
+        not_ours_before = self._started_epoch
         # Track whether the latest USER_INPUT belongs to a remote [Telegram] turn (True),
         # a local voice/terminal turn (False), or hasn't been seen yet (None).
         current_turn_is_remote: Optional[bool] = None
+        # Drill card the latest user turn answered; None for any other turn
+        turn_card: Optional[int] = None
 
         while not self._stop_event.is_set():
+            if time.monotonic() >= next_chat_check:
+                checked_at = time.time()
+                live = self._live_agy_transcript_path()
+                if live is not None and live != transcript:
+                    self._use_agy_transcript(live)
+                    transcript = live
+                    pos = agy_offset_since(live, not_ours_before)
+                    current_turn_is_remote = turn_card = None
+                not_ours_before = checked_at
+                next_chat_check = time.monotonic() + _AGY_CHAT_CHECK_SEC
+            if transcript is None:
+                transcript = self._resolve_agy_transcript_path()
+                if transcript is None:
+                    # Brand-new `agy` sessions create their transcript on the first prompt
+                    time.sleep(0.5)
+                    continue
+                # Start from end of existing transcript so we don't speak old history
+                pos = transcript.stat().st_size if transcript.exists() else 0
             if transcript.exists():
                 try:
                     size = transcript.stat().st_size
@@ -7765,6 +7839,7 @@ class PerlaLivePTY:
                                 if entry_type == "USER_INPUT":
                                     u_content = str(entry.get("content") or "")
                                     current_turn_is_remote = "[Telegram]" in u_content
+                                    turn_card = drill_card_id_in_prompt(u_content)
                                     if not current_turn_is_remote:
                                         with self._inflight_lock:
                                             self._pty_cancel_grace_until = 0.0
@@ -7793,7 +7868,13 @@ class PerlaLivePTY:
                                             "Ignoring stale aborted PTY response during supersede grace"
                                         )
                                         continue
-                                    self._process_pty_assistant_reply(content)
+                                    if current_turn_is_remote is None:
+                                        self._process_pty_assistant_reply(content)
+                                        continue
+                                    is_final = not entry.get("tool_calls") and entry.get(
+                                        "status", "DONE"
+                                    ) == "DONE"
+                                    self._speak_turn_reply(content, turn_card, is_final=is_final)
                 except OSError:
                     pass
             time.sleep(0.25)
