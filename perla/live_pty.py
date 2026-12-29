@@ -100,6 +100,9 @@ from perla.dictation import (
     TextInjector,
     is_undo_dictation_command,
 )
+from perla.english.feedback import practice_turn_in_prompt
+from perla.english.live import EnglishPractice
+from perla.english.phrases import is_start as is_practice_start
 from perla.gateway.agy_session import (
     agy_conversation_id_for_pid,
     agy_offset_since,
@@ -372,6 +375,11 @@ def _claude_resume_session_id(config: PerlaConfig) -> Optional[str]:
         if isinstance(arg, str) and arg.startswith("--resume="):
             return arg.split("=", 1)[1].strip() or None
     return None
+
+
+def _answered_by(prompt: str) -> Optional[int | str]:
+    """What a prompt answered: a drill card (int), an English practice turn (str), or nothing."""
+    return practice_turn_in_prompt(prompt) or drill_card_id_in_prompt(prompt)
 
 
 def _claude_uses_continue(config: PerlaConfig) -> bool:
@@ -1409,7 +1417,7 @@ def is_self_echo(
     """Detect when mic accidentally picked up Perla's own recent speaker output."""
     if not text or not last_spoken or elapsed_seconds > window_seconds:
         return False
-    if match_sleep_command(text):
+    if match_sleep_command(text) or is_practice_start(text):
         return False
     words = [w.lower() for w in _ECHO_WORD_RE.findall(text)]
     if not words or len(words) > 6:
@@ -2039,6 +2047,7 @@ class PerlaLivePTY:
             if config.mentor.enabled
             else None
         )
+        self.english = EnglishPractice(self)
         self.mentor_vault_sync: Optional[MentorVaultSync] = (
             MentorVaultSync(self.mentor, vault_dir=config.memory.vault_dir)
             if self.mentor is not None
@@ -3598,6 +3607,7 @@ class PerlaLivePTY:
             MacOSFallbackTTS.stop()
             self._drain_speak_queue()
             self.capture.drain()
+            self.english.stop("muted", speak=False)
             self._hud("muted", "Perla · Muted", "Press ⌥⇧M or click menu bar to unmute")
             logger.info("Perla muted")
         else:
@@ -3901,6 +3911,7 @@ class PerlaLivePTY:
             or self._follow_up_event.is_set()
             or self.commands.has_pending_confirmation
             or self.browser_gate.has_pending
+            or self.english.active
         )
 
         self._disarm_barge_in()
@@ -3941,6 +3952,7 @@ class PerlaLivePTY:
             self.commands.handle("cancel")
         if self.browser_gate.has_pending:
             self.browser_gate.cancel_pending()
+        self.english.stop("stopped", speak=False)
         if not self._muted_event.is_set():
             if had_active:
                 self._hud("action", "Perla · Stopped", "Cancelled active response")
@@ -4374,6 +4386,8 @@ class PerlaLivePTY:
 
     def set_voice_mode(self, mode_name: str, announce: bool = True) -> None:
         """Switch Perla voice mode (normal / brief / study / drill / focus) live via voice or menu bar."""
+        if self.english.on_mode_request(mode_name):
+            return
         prev_mode = self.modes.name
         spec = self.modes.set_mode(mode_name)
         spoken_msg = spec.spoken_confirmation
@@ -7741,8 +7755,14 @@ class PerlaLivePTY:
         if drill_completed and self.modes.name == "drill":
             self.set_voice_mode("normal", announce=False)
 
-    def _speak_turn_reply(self, content: str, card_id: Optional[int], *, is_final: bool) -> None:
-        """Speak one reply of a turn, grading it only if the turn answered drill card `card_id`."""
+    def _speak_turn_reply(
+        self, content: str, answered: Optional[int | str], *, is_final: bool
+    ) -> None:
+        """Speak one reply of a turn, grading it only if the turn answered a drill card (see `_answered_by`)."""
+        practice_turn = answered if isinstance(answered, str) else None
+        if self.english.on_chat_reply(practice_turn, content, is_final=is_final):
+            return
+        card_id = answered if isinstance(answered, int) else None
         # Text between tool calls is not the final reply, so a missing grade is normal there
         has_grade = "MENTOR_EVAL" in content.upper()
         self._process_pty_assistant_reply(
@@ -7776,13 +7796,13 @@ class PerlaLivePTY:
             # and the newest assistant text seen in that remote turn.
             turn_is_remote: dict[Path, bool] = {}
             remote_reply_text: dict[Path, str] = {}
-            # Drill card the latest user turn answered; None for any other turn
-            turn_card: dict[Path, Optional[int]] = {}
+            # What the latest user turn answered; None for any other turn
+            turn_answered: dict[Path, Optional[int | str]] = {}
             while not self._stop_event.is_set():
                 for fp, entry, content in watcher.poll_records():
                     prompt = extract_claude_user_prompt(entry)
                     if prompt:
-                        turn_card[fp] = drill_card_id_in_prompt(prompt)
+                        turn_answered[fp] = _answered_by(prompt)
                         turn_is_remote[fp] = "[Telegram]" in prompt
                         remote_reply_text.pop(fp, None)
                         if not turn_is_remote[fp]:
@@ -7801,9 +7821,9 @@ class PerlaLivePTY:
                                     self._remote_reply_active = False
                                     self._remote_reply_event.set()
                         continue
-                    queued_card = drill_card_id_in_prompt(extract_claude_queued_prompt(entry))
-                    if queued_card is not None:
-                        turn_card[fp] = queued_card
+                    queued_answer = _answered_by(extract_claude_queued_prompt(entry))
+                    if queued_answer is not None:
+                        turn_answered[fp] = queued_answer
                     if not content:
                         continue
                     with self._inflight_lock:
@@ -7811,7 +7831,7 @@ class PerlaLivePTY:
                     if in_cancel_grace:
                         continue
                     self._speak_turn_reply(
-                        content, turn_card.get(fp), is_final=is_claude_turn_end(entry)
+                        content, turn_answered.get(fp), is_final=is_claude_turn_end(entry)
                     )
                 time.sleep(0.25)
             return
@@ -7826,8 +7846,8 @@ class PerlaLivePTY:
         # Track whether the latest USER_INPUT belongs to a remote [Telegram] turn (True),
         # a local voice/terminal turn (False), or hasn't been seen yet (None).
         current_turn_is_remote: Optional[bool] = None
-        # Drill card the latest user turn answered; None for any other turn
-        turn_card: Optional[int] = None
+        # What the latest user turn answered; None for any other turn
+        turn_answered: Optional[int | str] = None
 
         while not self._stop_event.is_set():
             if time.monotonic() >= next_chat_check:
@@ -7837,7 +7857,7 @@ class PerlaLivePTY:
                     self._use_agy_transcript(live)
                     transcript = live
                     pos = agy_offset_since(live, not_ours_before)
-                    current_turn_is_remote = turn_card = None
+                    current_turn_is_remote = turn_answered = None
                 not_ours_before = checked_at
                 next_chat_check = time.monotonic() + _AGY_CHAT_CHECK_SEC
             if transcript is None:
@@ -7875,7 +7895,7 @@ class PerlaLivePTY:
                                 if entry_type == "USER_INPUT":
                                     u_content = str(entry.get("content") or "")
                                     current_turn_is_remote = "[Telegram]" in u_content
-                                    turn_card = drill_card_id_in_prompt(u_content)
+                                    turn_answered = _answered_by(u_content)
                                     if not current_turn_is_remote:
                                         with self._inflight_lock:
                                             self._pty_cancel_grace_until = 0.0
@@ -7910,7 +7930,7 @@ class PerlaLivePTY:
                                     is_final = not entry.get("tool_calls") and entry.get(
                                         "status", "DONE"
                                     ) == "DONE"
-                                    self._speak_turn_reply(content, turn_card, is_final=is_final)
+                                    self._speak_turn_reply(content, turn_answered, is_final=is_final)
                 except OSError:
                     pass
             time.sleep(0.25)
@@ -8185,6 +8205,9 @@ class PerlaLivePTY:
                 if not self._muted_event.is_set():
                     self._enqueue_speech(msg, record_latency=False)
                 return True
+
+        if self.english.handle_text(text):
+            return True
 
         # Before other matchers: "easy" is also a backend alias
         rated = self.mentor.handle_self_rating(text) if self.mentor is not None else None
@@ -8894,14 +8917,19 @@ class PerlaLivePTY:
         hold_to_talk: bool = False,
         max_hold_seconds: Optional[float] = None,
         hold_tail_seconds: Optional[float] = None,
+        max_seconds: Optional[float] = None,
+        end_check: Optional[Callable[[str, float], bool]] = None,
     ) -> Optional[np.ndarray]:
-        """Record speech until user pauses (or releases Hold-to-Talk); streams live partial words to HUD."""
+        """Record speech until user pauses (or releases Hold-to-Talk); streams live partial words to HUD.
+
+        `end_check(live_text, silence_seconds)` replaces the pause rules and turns the live caption off.
+        """
         cfg = self.config
         sr = cfg.audio.sample_rate
         chunk_sec = cfg.audio.chunk_size / sr
         thresh = cfg.conversation.silence_threshold
         vad_thresh = cfg.conversation.vad_threshold
-        max_sec = cfg.conversation.max_listen_seconds
+        max_sec = cfg.conversation.max_listen_seconds if max_seconds is None else max_seconds
 
         with self._ptt_hold_lock:
             my_hold_gen = self._ptt_hold_gen
@@ -8966,7 +8994,8 @@ class PerlaLivePTY:
             ):
                 return
             last_partial_sent[0] = clean
-            self._hud(hud_state, active_hud_title, clean)
+            if end_check is None:
+                self._hud(hud_state, active_hud_title, clean)
 
         stream_session = None
         if hasattr(self.stt, "start_stream"):
@@ -9211,6 +9240,10 @@ class PerlaLivePTY:
                         cached_smart_turn_silence = None
                     else:
                         silence_elapsed += chunk_sec
+                    if end_check is not None:
+                        if end_check(last_partial_sent[0], silence_elapsed) or speech_elapsed >= max_sec:
+                            break
+                        continue
                     base_short = silence_duration if patient_mode else min(silence_duration, 0.80)
                     if (
                         not is_voice
@@ -9623,6 +9656,11 @@ class PerlaLivePTY:
                             "Perla · Dictation Blocked",
                             f"Blocked ({res.blocked_reason})",
                         )
+                    continue
+
+                if self.english.listen_once():
+                    wake_pre_roll.clear()
+                    idle_silence_chunks = 0
                     continue
 
                 # 0) Push-to-Talk / Hold-to-Talk hotkey (⌥Space): listen directly without needing "Hey Perla"

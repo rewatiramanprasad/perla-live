@@ -784,8 +784,14 @@ class WhisperMLXEngine:
         condition_on_previous_text: Optional[bool] = None,
         no_speech_threshold: Optional[float] = None,
         compression_ratio_threshold: Optional[float] = None,
+        language: Optional[str] = None,
+        initial_prompt: Optional[str] = None,
     ) -> str:
-        """Transcribe int16 or float32 mono audio and apply hallucination + Hinglish filters."""
+        """Transcribe int16 or float32 mono audio and apply hallucination + Hinglish filters.
+
+        `language` transcribes this one call in that language, whatever the engine or environment is set to;
+        `initial_prompt` replaces the engine's prompt for this one call.
+        """
         with self._stt_lock:
             if not self._loaded or self._mlx_whisper is None:
                 # If waking after an idle unload (and load() isn't monkeypatched), load ONLY wake_model
@@ -850,20 +856,22 @@ class WhisperMLXEngine:
                     kwargs["initial_prompt"] = self.wake_prompt
             else:
                 eff_no_speech = 0.75 if no_speech_threshold is None else float(no_speech_threshold)
-                effective_lang = _resolve_language_override(self.language)
+                effective_lang = language or _resolve_language_override(self.language)
+                eff_task = "transcribe" if language else self.task
+                eff_prompt = self.initial_prompt if initial_prompt is None else initial_prompt
                 kwargs = {
                     "path_or_hf_repo": self._model_path or self.model,
-                    "task": self.task,
+                    "task": eff_task,
                     "temperature": eff_temperature,
                     "condition_on_previous_text": eff_cond_prev,
                     "no_speech_threshold": eff_no_speech,
                     "compression_ratio_threshold": eff_compression_ratio,
                     "logprob_threshold": -1.0,
                 }
-                if self.task != "translate" and effective_lang:
+                if eff_task != "translate" and effective_lang:
                     kwargs["language"] = effective_lang
-                if self.initial_prompt:
-                    kwargs["initial_prompt"] = self.initial_prompt
+                if eff_prompt:
+                    kwargs["initial_prompt"] = eff_prompt
 
             try:
                 with suppress_library_stdio(logger=logger):

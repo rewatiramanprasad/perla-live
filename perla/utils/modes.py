@@ -1,4 +1,4 @@
-"""Voice mode presets for Perla: Normal, Brief (coding), Study (Senior SWE mentor), Drill, and Focus."""
+"""Voice mode presets for Perla: Normal, Brief (coding), Study (Senior SWE mentor), Drill, Focus, English."""
 
 from __future__ import annotations
 
@@ -89,6 +89,18 @@ VOICE_MODES: dict[str, VoiceModeSpec] = {
         speech_max_chars=300,
         tts_rate=None,
         tts_pitch=None,
+    ),
+    # Started and ended by perla/english/live.py, never by a mode phrase or the config default
+    "english": VoiceModeSpec(
+        name="english",
+        label="English Practice",
+        prompt_prefix="",
+        allow_follow_up=True,
+        spoken_confirmation="English practice chal rahi hai.",
+        allows_detailed_speech=True,
+        speech_max_sentences=None,
+        speech_max_chars=None,
+        tts_rate="-4%",
     ),
 }
 

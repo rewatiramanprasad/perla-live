@@ -240,8 +240,14 @@ class FasterWhisperEngine:
         audio: np.ndarray,
         sample_rate: int = 16000,
         fast_wake: bool = False,
+        *,
+        language: Optional[str] = None,
+        initial_prompt: Optional[str] = None,
     ) -> str:
-        """Transcribe int16 or float32 mono audio and apply hallucination + Hinglish filters."""
+        """Transcribe int16 or float32 mono audio and apply hallucination + Hinglish filters.
+
+        `language` and `initial_prompt` replace the engine's own settings for this one call.
+        """
         with self._stt_lock:
             if not self._loaded or self._primary_model is None:
                 self.load()
@@ -278,8 +284,11 @@ class FasterWhisperEngine:
                 if self.wake_prompt:
                     kwargs["initial_prompt"] = self.wake_prompt
             else:
+                eff_task = "transcribe" if language else self.task
+                eff_language = language or self.language
+                eff_prompt = self.initial_prompt if initial_prompt is None else initial_prompt
                 kwargs = {
-                    "task": self.task,
+                    "task": eff_task,
                     "temperature": 0.0,
                     "condition_on_previous_text": False,
                     "no_speech_threshold": 0.6,
@@ -288,10 +297,10 @@ class FasterWhisperEngine:
                     "vad_filter": False,
                     "beam_size": 1,
                 }
-                if self.task != "translate" and self.language:
-                    kwargs["language"] = self.language
-                if self.initial_prompt:
-                    kwargs["initial_prompt"] = self.initial_prompt
+                if eff_task != "translate" and eff_language:
+                    kwargs["language"] = eff_language
+                if eff_prompt:
+                    kwargs["initial_prompt"] = eff_prompt
 
             segments_iter, _info = target_model.transcribe(audio_f32, **kwargs)
             seg_dicts = [_segment_to_dict(seg) for seg in segments_iter]

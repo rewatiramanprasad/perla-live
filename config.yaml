@@ -399,6 +399,20 @@ mentor:
   weekly_report_day: "sun"
   passive_friction_enabled: true
 
+english_practice:
+  # Spoken interview practice: say "English practice" to start and "stop practice" to end.
+  enabled: true
+  # "whisper" or "apple". Compare them on your own voice with `python -m perla.english.stt_check --record`.
+  recogniser: "whisper"
+  planning_seconds: 60.0
+  max_answer_seconds: 120.0
+  end_silence_seconds: 7.0
+  # Answers are kept as WAV files on this machine only. "practice recordings delete karo" removes them all.
+  save_audio: true
+  recordings_dir: "~/.perla/english_practice"
+  keep_days: 30
+  max_total_mb: 200
+
 orchestrator:
   # Multi-Worker Background Orchestrator (parallel non-blocking coding/research workers with per-repo write locks).
   enabled: true

@@ -522,6 +522,8 @@ Say `"diagnostics chalao"`, `"audio check karo"`, or `"run diagnostics"` anytime
 - **Voice Study/Drill, Telegram Quizzes & Obsidian Vault Sync**: Practice hands-free in `study` or `drill` voice modes, run 60-second Telegram inline-button micro-quizzes (`/quiz`, `/radar`), auto-sync review notes to `~/.perla/vault/mentor/`, and turn repeated terminal build friction (`>=3` hits in 7 days) into targeted revision cards.
 - **5-YoE Code Review Roast & Offline Weakness Radar**: Copy code and say `"code roast karo"` (or send `/roast <code>` on Telegram) for a senior-level bug/scale/security roast with fail-closed secret/privacy guards, and track all 8 pillars visually in the Dashboard's **100% offline SVG Weakness Radar**.
 
+- **Spoken English Practice**: Say `"English practice"` for one interview question, a minute to think, and three attempts at it, then one new question of the same type. Each answer gets one content tip and at most two language points; Perla first says what it heard, lets you correct it, and only saves mistakes you confirmed. Answers stay on this machine as WAV files (`english_practice:` in `config.yaml`). Check which recogniser keeps your mistakes with `python -m perla.english.stt_check --record`.
+
 ### 17. Focus Guardian (Opt-In)
 
 - **Distraction Nudges & Daily Focus Score (`focus_guardian.enabled: true`)**: Monitors the frontmost app and active browser tab (never penalized by background tabs) against configurable distracting sites (`youtube`, `instagram`, `netflix`, `reddit`, `x.com`, etc. with word-boundary matching so work domains like `dropbox.com` or `linux.com` are never falsely flagged).
@@ -678,6 +680,8 @@ Gives Perla continuous local screen awareness for study and debugging while cutt
 | `"Focus score"` / `"Aaj ka focus"` / `"Mera focus score"` | Spoken daily focus score, focused vs distracted time, top distraction & nudge count |
 | `"Code roast karo"` / `"Roast my code"` *(Telegram: `/roast <code>`)* | Privacy-guarded 5-YoE Senior SWE Code Review Roast of clipboard/pasted code |
 | `"Drill mode on"` / `"Weak points batao"` *(Telegram: `/quiz`, `/radar`)* | FSRS-6 Senior SWE active-recall drill, weakness radar & Telegram micro-quizzes |
+| `"English practice"` / `"Stop practice"` | Start or end spoken interview practice; end an answer with `"That's my answer"` or `"Bas itna hi"` |
+| `"Practice recordings delete karo"` *(or `python -m perla.english.recordings --delete-all`)* | Delete every saved practice recording |
 
 ### Multi-Session Watcher & Prompt Router (`agy` & `claude`, Voice + Telegram)
 
@@ -872,6 +876,11 @@ perla-live/
 │   │   ├── engine.py                 # Perla Flow Dictation controller & undo
 │   │   ├── formatter.py              # App-aware formatting & personal dictionary
 │   │   └── injector.py               # Fail-closed secure-field guard & atomic clipboard injection
+│   ├── english/
+│   │   ├── session.py / live.py      # Spoken interview practice: state machine & its hooks into the live app
+│   │   ├── feedback.py / phrases.py  # AI brief & hidden trailer, spoken commands
+│   │   ├── store.py / recordings.py  # Confirmed mistakes in mentor.db, local WAV files
+│   │   └── recogniser.py / stt_check.py  # Fixed English recogniser & "does it keep my mistakes?" check
 │   ├── mentor/
 │   │   ├── fsrs.py / curriculum.py   # Pure-Python FSRS-6 scheduler & 8-pillar 44-concept 5-YoE Skill DAG
 │   │   ├── store.py / engine.py      # SQLite WAL+FTS5 mentor DB, Hybrid Elo & root-gap detection
@@ -936,6 +945,7 @@ All runtime settings live in [`config.yaml`](config.yaml) and **hot-reload autom
 | `~/.perla/keywords.txt` | Plain-text zero-training `sherpa-onnx` KWS keywords (`wake` / `sleep` / `stop`) |
 | `~/.perla/voiceprints/` | Multi-user local Voiceprint Lock profiles (`<name>.npy`, `<name>_anchor.npy`, `.json`, `chmod 600`) |
 | `~/.perla/mentor.db` | Senior SWE Mentor FSRS-6 spaced repetition, mastery Elo & weak-point SQLite WAL database (`chmod 600`) |
+| `~/.perla/english_practice/` | Spoken answers from English practice as WAV (`chmod 600`, kept 30 days / 200 MB, `save_audio: false` turns it off) |
 | `~/.perla/focus_stats.json` | Opt-in Focus Guardian daily focused vs distracted stats & focus score (`chmod 600`) |
 | `~/.perla/vault/` | Voice capture daily PKM notes (`daily/`) and synced Senior SWE Mentor Obsidian notes (`mentor/`) |
 | `~/.perla/second_brain.db` | Local Second-Brain Folder RAG SQLite WAL + FTS5 + bilingual RRF index (`perla-doctor --index-folder`) |

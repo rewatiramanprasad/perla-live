@@ -764,6 +764,39 @@ class MentorConfig:
 
 
 @dataclass
+class EnglishPracticeConfig:
+    enabled: bool = True
+    recogniser: str = "whisper"
+    planning_seconds: float = 60.0
+    max_answer_seconds: float = 120.0
+    end_silence_seconds: float = 7.0
+    save_audio: bool = True
+    recordings_dir: str = "~/.perla/english_practice"
+    keep_days: float = 30.0
+    max_total_mb: float = 200.0
+
+    def __post_init__(self) -> None:
+        self.enabled = True if self.enabled is None else bool(self.enabled)
+        self.save_audio = True if self.save_audio is None else bool(self.save_audio)
+        name = str(self.recogniser or "").strip().lower()
+        self.recogniser = name if name in ("whisper", "apple") else "whisper"
+        self.recordings_dir = str(self.recordings_dir or "").strip() or "~/.perla/english_practice"
+        for key, default, low, high in (
+            ("planning_seconds", 60.0, 5.0, 600.0),
+            ("max_answer_seconds", 120.0, 20.0, 600.0),
+            ("end_silence_seconds", 7.0, 2.0, 30.0),
+            ("keep_days", 30.0, 0.0, 3650.0),
+            ("max_total_mb", 200.0, 1.0, 10000.0),
+        ):
+            value = getattr(self, key)
+            try:
+                number = default if value is None or isinstance(value, bool) else float(value)
+            except (TypeError, ValueError):
+                number = default
+            setattr(self, key, max(low, min(high, number)) if math.isfinite(number) else default)
+
+
+@dataclass
 class OrchestratorConfig:
     enabled: bool = True
     max_concurrent: int = 4
@@ -849,6 +882,7 @@ class PerlaConfig:
     dictation: DictationConfig = field(default_factory=DictationConfig)
     shell_hook: ShellHookConfig = field(default_factory=ShellHookConfig)
     mentor: MentorConfig = field(default_factory=MentorConfig)
+    english_practice: EnglishPracticeConfig = field(default_factory=EnglishPracticeConfig)
     orchestrator: OrchestratorConfig = field(default_factory=OrchestratorConfig)
     connectors: ConnectorsConfig = field(default_factory=ConnectorsConfig)
 
@@ -963,6 +997,7 @@ def load_config(path: Optional[str | Path] = None) -> PerlaConfig:
         dictation=_build_section(DictationConfig, raw_data.get("dictation")),
         shell_hook=_build_section(ShellHookConfig, raw_data.get("shell_hook")),
         mentor=_build_section(MentorConfig, raw_data.get("mentor")),
+        english_practice=_build_section(EnglishPracticeConfig, raw_data.get("english_practice")),
         orchestrator=_build_section(OrchestratorConfig, raw_data.get("orchestrator")),
         connectors=_build_section(ConnectorsConfig, raw_data.get("connectors")),
     )

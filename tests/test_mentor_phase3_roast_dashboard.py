@@ -18,6 +18,7 @@ from perla.brain.streaming_client import StreamResult
 from perla.brain.tools import BrainToolRegistry
 from perla.bridge.telegram import REMOTE_SAFE_BRAIN_TOOLS, TelegramBridge
 from perla.config import BrainConfig, load_config
+from perla.english.live import EnglishPractice
 from perla.memory.store import PersonalMemoryManager
 from perla.mentor.code_roast import (
     CODE_ROAST_SECRET_REFUSAL_MESSAGE,
@@ -880,6 +881,7 @@ class TestPhase3AuditRegressions:
 
         session = live_pty_mod.PerlaLivePTY.__new__(live_pty_mod.PerlaLivePTY)
         session.mentor = mentor_mgr
+        session.english = EnglishPractice(session)
         session._stop_event = threading.Event()
         session._muted_event = threading.Event()
         session._brain_cancel_event = threading.Event()

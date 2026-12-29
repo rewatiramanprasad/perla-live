@@ -27,6 +27,7 @@ from perla.bridge.telegram import (
     build_bridge_from_config,
 )
 from perla.config import BrainConfig, ConversationConfig, PerlaConfig
+from perla.english.live import EnglishPractice
 from perla.memory.store import PersonalMemoryManager
 from perla.mentor import (
     FSRS6_DEFAULT_W,
@@ -205,6 +206,7 @@ class TestP01VoiceDrillEndToEnd:
         stub = object.__new__(PerlaLivePTY)
         stub.mentor = mentor
         stub.modes = VoiceModeManager("normal")
+        stub.english = EnglishPractice(stub)
         stub._muted_event = threading.Event()
         stub._follow_up_event = threading.Event()
         stub._last_written_reply = ""

@@ -42,7 +42,7 @@ _CALL_TITLE_KEYWORDS: tuple[str, ...] = (
     "in a call",
 )
 
-_QUIET_MODES: frozenset[str] = frozenset({"focus", "sleep", "quiet", "dnd"})
+_QUIET_MODES: frozenset[str] = frozenset({"focus", "sleep", "quiet", "dnd", "english"})
 
 
 def is_macos_dnd_active() -> bool:
@@ -116,7 +116,7 @@ def evaluate_proactive_gate(
 
     Rules:
     - Muted -> ``"suppress"`` (never interrupt or flash when explicitly muted).
-    - Focus/Sleep mode, OS DND/Focus Assist, active video/audio call, or active mic -> ``"silent_pill"``.
+    - Focus/Sleep mode, English practice, OS DND/Focus Assist, active video/audio call, or active mic -> ``"silent_pill"``.
     - Otherwise -> ``"speak"``.
     """
     if is_muted:
