@@ -349,6 +349,17 @@ class TestResumedChatEndToEnd:
         assert _wait(lambda: len(spoken) > 1)
         assert spoken == ["Pehli chat ka jawab.", "Nayi chat ka jawab."]
 
+    @pytest.mark.parametrize("live_app", ["agy"], indirect=True)
+    def test_study_worker_chat_is_not_mistaken_for_the_main_chat(self, live_app, held):
+        app, _chat, spoken = live_app
+        # `agy` was just started and has no chat yet; the study worker already speaks its own replies
+        held.switch(None)
+        app._transcript_path = None
+        app._study_voice_session_id = "study-chat"
+        _agy_write(agy_session.agy_transcript_path("study-chat"), "PLANNER_RESPONSE", "study jawab")
+        assert app._resolve_agy_transcript_path() != agy_session.agy_transcript_path("study-chat")
+        assert spoken == []
+
     def test_telegram_question_gets_its_answer_back(self, live_app, monkeypatch):
         app, chat, spoken = live_app
 

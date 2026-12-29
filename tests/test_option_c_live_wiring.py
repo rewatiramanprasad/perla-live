@@ -8,8 +8,10 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sqlite3
 import threading
 import time
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -24,6 +26,7 @@ from perla.audio.voiceprint import VoiceprintResult
 from perla.brain import FastAgyVoiceBrain, FastVoiceResult, classify_voice_turn_route
 from perla.config import load_config
 from perla.live_pty import PerlaLivePTY, _is_external_guided_tour_active
+from perla.mentor.engine import MentorManager
 from perla.ui import (
     UIElementCandidate,
     UniversalLessonPlan,
@@ -1162,6 +1165,103 @@ def test_study_mode_routes_fast_voice_to_pinned_study_session_and_never_main_pty
     finally:
         app._cancel_hud_reset_timer()
         app.dictation.close()
+
+
+class _FakeStudyBrain:
+    """Stands in for the `agy` worker bound to the pinned study chat."""
+
+    reply = "Sahi jawab!"
+    ok = True
+
+    def __init__(self, *, model: str = "", conversation_id: str | None = None) -> None:
+        self.conversation_id = conversation_id
+        self.prompts: list[str] = []
+
+    def stream_turn(self, prompt_text: str, *, voice_mode="normal", on_clause=None, cancel_event=None):
+        self.prompts.append(prompt_text)
+        if not self.ok:
+            return FastVoiceResult(text="", ok=False, fallback_to_pty=True, error="agy not signed in")
+        on_clause(self.reply)
+        return FastVoiceResult(
+            text=self.reply, ok=True, clauses_emitted=1, conversation_id=self.conversation_id
+        )
+
+    def close(self) -> None:
+        pass
+
+
+@pytest.fixture(params=["agy", "claude"])
+def study_app(request, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Live app with a pinned study chat, and everything typed into the main chat captured."""
+    app = _make_live_app(tmp_path, backend=request.param)
+    app._pinned_sessions_path = tmp_path / "pinned_sessions.json"
+    _write_pinned_study_file(app._pinned_sessions_path, session_id="study-chat")
+    main_chat: list[str] = []
+    monkeypatch.setattr(app, "_inject_prompt", lambda prompt, **_kw: main_chat.append(prompt))
+    monkeypatch.setattr(app, "_can_start_agy_voice_brain", lambda: True)
+    brain_cls = type("Brain", (_FakeStudyBrain,), {})
+    monkeypatch.setattr("perla.live_pty.FastAgyVoiceBrain", brain_cls)
+
+    def ask(text: str) -> None:
+        app._dispatch_user_query(text)
+        if app._fast_voice_thread is not None:
+            app._fast_voice_thread.join(timeout=3.0)
+
+    yield app, ask, main_chat, brain_cls
+    app._cancel_hud_reset_timer()
+    app.dictation.close()
+
+
+def _start_drill(app: PerlaLivePTY, tmp_path: Path) -> None:
+    app.mentor = MentorManager(db_path=tmp_path / "mentor.db")
+    app.mentor.start_drill(limit=2)
+    app.modes.set_mode("drill")
+
+
+def _saved_ratings(app: PerlaLivePTY) -> list[int]:
+    with closing(sqlite3.connect(str(app.mentor.store.db_path))) as conn:
+        return [r[0] for r in conn.execute("SELECT rating FROM review_logs ORDER BY id")]
+
+
+def test_study_questions_stay_out_of_the_main_chat_but_coding_does_not(study_app) -> None:
+    app, ask, main_chat, _brain_cls = study_app
+    app.set_voice_mode("study", announce=False)
+    ask("ROCE aur ROE me kya farq hai?")
+    assert main_chat == []
+    assert app._study_voice_brain.conversation_id == "study-chat"
+    assert len(app._study_voice_brain.prompts) == 1
+
+    ask("is repo me bug fix karo")
+    assert len(main_chat) == 1
+    assert len(app._study_voice_brain.prompts) == 1
+
+
+def test_drill_answer_that_mentions_dev_tools_is_graded_in_the_study_chat(study_app, tmp_path) -> None:
+    app, ask, main_chat, brain_cls = study_app
+    brain_cls.reply = 'Sahi! [MENTOR_EVAL: {"rating": 3, "missing": []}]'
+    _start_drill(app, tmp_path)
+    ask("pehle pytest se test likhenge, phir git rebase karke merge karenge")
+    assert main_chat == []
+    assert "[Active Drill Card #" in app._study_voice_brain.prompts[0]
+    assert _saved_ratings(app) == [3]
+
+
+def test_drill_answer_falls_back_to_the_main_chat_if_the_study_chat_fails(study_app, tmp_path) -> None:
+    app, ask, main_chat, brain_cls = study_app
+    brain_cls.ok = False
+    _start_drill(app, tmp_path)
+    ask("event loop block ho jata hai")
+    assert len(main_chat) == 1
+    assert "[Active Drill Card #" in main_chat[0]
+    assert _saved_ratings(app) == []
+
+
+@pytest.mark.parametrize("study_app", ["claude"], indirect=True)
+def test_claude_normal_mode_still_uses_the_main_chat(study_app) -> None:
+    app, ask, main_chat, _brain_cls = study_app
+    ask("ROCE aur ROE me kya farq hai?")
+    assert len(main_chat) == 1
+    assert app._study_voice_brain is None
 
 
 def test_normal_mode_uses_normal_fast_voice_brain_not_pinned_study_session(

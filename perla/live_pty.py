@@ -336,7 +336,9 @@ def _strip_agy_conversation_args(extra_args: list[Any]) -> list[str]:
 _AGY_CHAT_CHECK_SEC = 2.0
 
 
-def _discover_latest_agy_transcript(since_epoch: float = 0.0) -> Optional[Path]:
+def _discover_latest_agy_transcript(
+    since_epoch: float = 0.0, *, exclude: frozenset[str] = frozenset()
+) -> Optional[Path]:
     """Find the most recently modified `agy` transcript.jsonl created/updated after `since_epoch`."""
     brain_dir = Path.home() / ".gemini/antigravity-cli/brain"
     if not brain_dir.is_dir():
@@ -345,6 +347,8 @@ def _discover_latest_agy_transcript(since_epoch: float = 0.0) -> Optional[Path]:
     best_mtime = since_epoch
     try:
         for child in brain_dir.iterdir():
+            if child.name in exclude:
+                continue
             cand = child / ".system_generated/logs/transcript.jsonl"
             try:
                 if cand.is_file():
@@ -4698,6 +4702,26 @@ class PerlaLivePTY:
             return False
         if getattr(self, "_fast_voice_brain", None) is not None:
             return True
+        return self._can_start_agy_voice_brain()
+
+    def _should_use_study_voice_brain(self) -> bool:
+        """Return True when Study/Drill turns can go to the pinned `agy` study chat.
+
+        This holds on the Claude backend too, so studying never fills the main coding chat.
+        """
+        if getattr(self, "_study_voice_brain", None) is not None:
+            return True
+        if self._active_backend_kind() == "agy":
+            return self._should_use_fast_voice_brain()
+        return (
+            self._active_backend_kind() == "claude"
+            and bool(getattr(self, "_fast_voice_enabled", False))
+            and not getattr(self, "is_standalone", False)
+            and self._can_start_agy_voice_brain()
+        )
+
+    def _can_start_agy_voice_brain(self) -> bool:
+        """Return True when a live CLI session is running and the `agy` binary is installed."""
         inst_dict = getattr(self, "__dict__", {})
         if "_inject_prompt" in inst_dict or "_write_to_pty" in inst_dict:
             return False
@@ -4760,7 +4784,7 @@ class PerlaLivePTY:
         clean_sid = str(session_id or "").strip()
         if not clean_sid:
             return None
-        if self._active_backend_kind() != "agy":
+        if self._active_backend_kind() not in ("agy", "claude"):
             return None
         lock = getattr(self, "_fast_voice_lock", None)
         if lock is None:
@@ -5539,6 +5563,14 @@ class PerlaLivePTY:
                 active_app=app_name,
                 voice_mode=cur_voice_mode,
             )
+            if (
+                turn_route == "deep_coding"
+                and cur_voice_mode == "drill"
+                and self.mentor is not None
+                and self.mentor.is_drill_active
+            ):
+                # An answer that mentions pytest or git is still an answer, not a coding request
+                turn_route = "fast_voice"
             self._last_turn_route = turn_route
             if turn_route == "fast_voice":
                 study_sid = (
@@ -5546,10 +5578,7 @@ class PerlaLivePTY:
                     if cur_voice_mode in ("study", "drill")
                     else None
                 )
-                if study_sid and (
-                    self._should_use_fast_voice_brain()
-                    or getattr(self, "_study_voice_brain", None) is not None
-                ):
+                if study_sid and self._should_use_study_voice_brain():
                     study_brain = self._get_or_create_study_voice_brain(study_sid)
                     if study_brain is not None and self._run_fast_voice_turn(
                         text,
@@ -5831,7 +5860,14 @@ class PerlaLivePTY:
             return self._transcript_path
         if self.conversation_id:
             return agy_transcript_path(self.conversation_id)
-        discovered = _discover_latest_agy_transcript(since_epoch=getattr(self, "_started_epoch", 0.0))
+        # Perla speaks her voice workers' replies as they stream, so never follow those chats here
+        workers = (getattr(self, "_fast_voice_brain", None), getattr(self, "_study_voice_brain", None))
+        worker_chats = {getattr(brain, "conversation_id", None) for brain in workers}
+        worker_chats.add(getattr(self, "_study_voice_session_id", None))
+        discovered = _discover_latest_agy_transcript(
+            since_epoch=getattr(self, "_started_epoch", 0.0),
+            exclude=frozenset(c for c in worker_chats if isinstance(c, str)),
+        )
         if discovered is not None:
             self._use_agy_transcript(discovered)
         return discovered
