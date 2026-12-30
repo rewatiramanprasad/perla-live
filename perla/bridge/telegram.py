@@ -54,6 +54,17 @@ from perla.bridge.hitl_bridge import (
     ApprovalTicket,
     RemoteApprovalBroker,
 )
+from perla.bridge.honest_replies import (
+    TIMED_OUT,
+    LateAnswer,
+    label_backup,
+    label_document,
+    label_late,
+    nobody_answered,
+    send_when_online,
+    shown_name,
+    why_no_answer,
+)
 from perla.bridge.remote_control import LaptopControl, TravelMode, parse_travel_command
 from perla.config import BrainConfig, PerlaConfig, load_config, resolve_default_config_path
 from perla.gateway.session_watcher import (
@@ -2096,6 +2107,9 @@ class TelegramBridge:
         ) * 1024 * 1024
         self.agy_responder = agy_responder
         self.route_to_agy = bool(route_to_agy)
+        # Which CLI the main chat is, and whether the user expects one even when none is connected
+        self.main_chat_name: Callable[[], str] = lambda: "agy"
+        self.main_chat_expected = False
         self.agy_timeout_seconds = max(1.0, float(agy_timeout_seconds))
         self._chat_log_path = Path(chat_log_path).expanduser() if chat_log_path is not None else None
         self.transcriber = transcriber
@@ -2199,6 +2213,7 @@ class TelegramBridge:
         *,
         cancel_event: Optional[threading.Event] = None,
         on_progress: Optional[Callable[[str], None]] = None,
+        on_late: Optional[Callable[[str], None]] = None,
     ) -> tuple[bool, str]:
         fn = self.agy_responder
         if fn is None:
@@ -2212,6 +2227,8 @@ class TelegramBridge:
                 kwargs["cancel_event"] = cancel_event
             if on_progress is not None and (has_var_kw or "on_progress" in params):
                 kwargs["on_progress"] = on_progress
+            if on_late is not None and (has_var_kw or "on_late" in params):
+                kwargs["on_late"] = on_late
         except (TypeError, ValueError):
             pass
         try:
@@ -2226,6 +2243,31 @@ class TelegramBridge:
         if isinstance(res, str):
             return (bool(res.strip()), res)
         return (False, "invalid agy responder result")
+
+    def _responder_answers_late(self) -> bool:
+        """True if the main chat keeps working after a timeout and can hand over its answer later."""
+        try:
+            return "on_late" in inspect.signature(self.agy_responder).parameters  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return False
+
+    def _send_late_answer(self, question: str, answer: str) -> None:
+        """Send the main chat's own answer that came after the backup had already replied."""
+        if self._stop_event.is_set() or not self.is_configured:
+            return
+        text = redact_secrets(label_late(shown_name(self.main_chat_name()), question, answer))[:4000]
+        try:
+            send_when_online(lambda: self._send_api_message(self.allowed_chat_id, text), self._stop_event)
+        except Exception as exc:
+            log_event("telegram_late_answer_failed", level="WARNING", error=redact_secrets(str(exc)))
+            return
+        with self._last_reply_lock:
+            self._last_assistant_reply = redact_secrets(answer)
+        log_event("telegram_late_answer_sent", chars=len(answer))
+        try:
+            append_telegram_chat_message(self.chat_log_path, direction="out", text=text, route="agy")
+        except Exception as exc:
+            logger.debug("Telegram late answer log write failed: %s", redact_secrets(str(exc)))
 
     def _push_async_job_message(self, chat_id: str, text: str, route: str) -> None:
         """Push a redacted async job progress or completion message to Telegram & chat history."""
@@ -2782,7 +2824,9 @@ class TelegramBridge:
             if not safe:
                 log_event("telegram_remote_safety_blocked", reason=block_reason)
                 return ("Blocked by SafetyGate", block_reason, True, None)
-            llm_reply, _route = self._answer_prompt_with_llm(prompt, allow_agy=True)
+            llm_reply, llm_route = self._answer_prompt_with_llm(prompt, allow_agy=True)
+            if llm_reply is not None and llm_route == "unanswered":
+                return ("agy unavailable", f"{redact_secrets(llm_reply)}\nTask vault mein saved hai.", False, None)
             if llm_reply is not None:
                 return ("Sent to agy 🚀", redact_secrets(llm_reply), True, None)
             return (
@@ -3048,16 +3092,24 @@ class TelegramBridge:
         cancel_event: Optional[threading.Event] = None,
         on_progress: Optional[Callable[[str], None]] = None,
     ) -> tuple[Optional[str], str]:
-        """Answer a prompt via active agy (when allowed), then automatic fallback to isolated StandaloneBrain."""
+        """Ask the main chat (when allowed), then the backup model, whose answer always says it is the backup.
+
+        Route "unanswered" means neither of them had an answer; the text then explains why.
+        """
+        name = shown_name(self.main_chat_name())
+        late: Optional[LateAnswer] = None
+        why = ""
         if cancel_event is not None and cancel_event.is_set():
             return ("Job cancelled.", "cancelled")
 
         if allow_agy and self.route_to_agy and self.agy_responder is not None:
+            late = LateAnswer(lambda answer: self._send_late_answer(prompt, answer))
             try:
                 ok, agy_reply = self._invoke_agy_responder(
                     prompt,
                     cancel_event=cancel_event,
                     on_progress=on_progress,
+                    on_late=late.arrived,
                 )
             except Exception as exc:
                 ok, agy_reply = (False, redact_secrets(str(exc)))
@@ -3071,10 +3123,43 @@ class TelegramBridge:
                 level="INFO",
                 reason=redact_secrets(clean_agy[:180] if clean_agy else "agy_unavailable"),
             )
+            why = why_no_answer(
+                name,
+                redact_secrets(clean_agy),
+                seconds=self.agy_timeout_seconds,
+                comes_later=clean_agy == TIMED_OUT and self._responder_answers_late(),
+                is_error_text=is_agy_failure_response,
+            )
+        elif allow_agy and self.route_to_agy and self.main_chat_expected:
+            why = f"{name} abhi chal nahi raha."
 
-        if cancel_event is not None and cancel_event.is_set():
+        try:
+            backup_text, backup_error, cancelled = self._ask_backup(prompt, cancel_event)
+        except Exception as exc:
+            if not why:
+                raise
+            backup_text, backup_error, cancelled = "", redact_secrets(str(exc)), False
+        if cancelled:
+            if late is not None:
+                late.drop()
             return ("Job cancelled.", "cancelled")
+        real_answer = late.take_or_wait() if late is not None else ""
+        if real_answer:
+            return (real_answer, "agy")
+        if backup_text:
+            return (label_backup(name, why, backup_text) if why else backup_text, "brain")
+        if why:
+            return (nobody_answered(why, backup_error), "unanswered")
+        if backup_error:
+            return (f"AI response error: {backup_error}", "brain")
+        return (None, "local")
 
+    def _ask_backup(
+        self, prompt: str, cancel_event: Optional[threading.Event]
+    ) -> tuple[str, str, bool]:
+        """Ask the isolated backup model. Returns (text, error, cancelled)."""
+        if cancel_event is not None and cancel_event.is_set():
+            return ("", "", True)
         if self.brain is not None:
             if cancel_event is not None:
                 try:
@@ -3087,16 +3172,10 @@ class TelegramBridge:
                     res = self.brain.respond(prompt, auto_persona=False)
             else:
                 res = self.brain.respond(prompt, auto_persona=False)
-            if cancel_event is not None and cancel_event.is_set():
-                return ("Job cancelled.", "cancelled")
-            if getattr(res, "cancelled", False):
-                return ("Job cancelled.", "cancelled")
-            if res.text:
-                return (res.text, "brain")
-            if res.error:
-                return (f"AI response error: {redact_secrets(res.error)}", "brain")
-
-        return (None, "local")
+            if (cancel_event is not None and cancel_event.is_set()) or getattr(res, "cancelled", False):
+                return ("", "", True)
+            return (res.text or "", redact_secrets(res.error or ""), False)
+        return ("", "", False)
 
     def _discover_outbound_candidates(self, query: str) -> list[Path]:
         """Discover candidate local files from explicit paths, SecondBrainIndex, search_local_files, and bounded walk."""
@@ -4759,6 +4838,8 @@ class TelegramBridge:
             # Route untrusted external Telegram documents strictly to isolated StandaloneBrain
             # (REMOTE_SAFE_BRAIN_TOOLS) — NEVER inject raw external document text into live agy PTY!
             llm_reply, llm_route = self._answer_prompt_with_llm(prompt, allow_agy=False)
+            if llm_reply is not None and self.route_to_agy and self.agy_responder is not None:
+                llm_reply = label_document(shown_name(self.main_chat_name()), llm_reply)
             log_event(
                 "telegram_document_analyzed",
                 filename=safe_name,

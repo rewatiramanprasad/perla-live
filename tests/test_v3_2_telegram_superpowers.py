@@ -312,7 +312,7 @@ class TestTelegramPhotoAndDocumentQA:
                     },
                 }
             )
-            assert r_csv is not None and r_csv.startswith("FallbackBrain:")
+            assert r_csv is not None and r_csv.startswith("ℹ️ Backup ka jawab (agy ka nahi)") and "\n\nFallbackBrain:" in r_csv
             assert len(agy_prompts) == 0
             assert len(brain.calls) == 1
             assert "expenses.csv" in brain.calls[0]
@@ -334,7 +334,7 @@ class TestTelegramPhotoAndDocumentQA:
                     },
                 }
             )
-            assert r_pptx is not None and r_pptx.startswith("FallbackBrain:")
+            assert r_pptx is not None and r_pptx.startswith("ℹ️ Backup ka jawab (agy ka nahi)") and "\n\nFallbackBrain:" in r_pptx
             assert len(agy_prompts) == 0
             assert len(brain.calls) == 2
             assert "Q4 Launch Plan" in brain.calls[1]

@@ -117,7 +117,8 @@ class TestSmartTelegramRouting:
             r_fb_to = bridge.handle_update(
                 {"update_id": 3, "message": {"chat": {"id": 555001}, "text": "Explain asyncio gather"}}
             )
-            assert r_fb_to == "FreeBrain: Explain asyncio gather"
+            label = "⚠️ Backup ka jawab (agy ka nahi): agy"
+            assert r_fb_to == f"{label} ne 45 second mein jawab nahi diya.\n\nFreeBrain: Explain asyncio gather"
             assert brain.calls == ["Explain asyncio gather"]
 
             # 4. agy returns quota/subscription error text -> automatic fallback to Free StandaloneBrain
@@ -125,7 +126,8 @@ class TestSmartTelegramRouting:
             r_fb_q = bridge.handle_update(
                 {"update_id": 4, "message": {"chat": {"id": 555001}, "text": "Explain SQLite WAL mode"}}
             )
-            assert r_fb_q == "FreeBrain: Explain SQLite WAL mode"
+            assert r_fb_q.startswith(f"{label} ne ye error diya: “Error: Quota exceeded")
+            assert r_fb_q.endswith("\n\nFreeBrain: Explain SQLite WAL mode")
             assert brain.calls[-1] == "Explain SQLite WAL mode"
 
             # 5. agy raises exception -> automatic fallback to Free StandaloneBrain
@@ -133,7 +135,7 @@ class TestSmartTelegramRouting:
             r_fb_ex = bridge.handle_update(
                 {"update_id": 5, "message": {"chat": {"id": 555001}, "text": "Explain Python dataclasses"}}
             )
-            assert r_fb_ex == "FreeBrain: Explain Python dataclasses"
+            assert r_fb_ex == f"{label} se jawab nahi mila.\n\nFreeBrain: Explain Python dataclasses"
 
             # Verify persisted routes in telegram_chat.jsonl
             history = load_telegram_chat_history(chat_log, limit=20)

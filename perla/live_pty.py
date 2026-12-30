@@ -87,6 +87,7 @@ from perla.bridge import (
     is_agy_failure_response,
     resolve_telegram_credentials,
 )
+from perla.bridge.honest_replies import BUSY, CANCELLED, NO_ANSWER, TIMED_OUT
 from perla.bridge.telegram import run_agy_headless_query
 from perla.config import (
     PerlaConfig,
@@ -106,6 +107,7 @@ from perla.english.live import EnglishPractice
 from perla.english.phrases import is_start as is_practice_start
 from perla.gateway.agy_session import (
     agy_conversation_id_for_pid,
+    agy_last_prompt,
     agy_offset_since,
     agy_transcript_path,
 )
@@ -118,6 +120,7 @@ from perla.gateway.claude_watcher import (
     snapshot_claude_session_files,
 )
 from perla.gateway.multi_cli import MultiCLIGateway
+from perla.gateway.remote_turns import TELEGRAM_TAG, RemoteTurns, TurnFollower
 from perla.gateway.session_watcher import MultiSessionManager, _run_subprocess_cancellable
 from perla.meetings import MeetingCopilot
 from perla.memory import ClipboardMemoryManager, PersonalMemoryManager
@@ -1954,9 +1957,7 @@ class PerlaLivePTY:
         self._backchannel_lock = threading.Lock()
         self._stdout_lock = threading.Lock()
         self._remote_agy_lock = threading.Lock()
-        self._remote_reply_lock = threading.Lock()
-        self._remote_reply_event = threading.Event()
-        self._remote_reply_text: str = ""
+        self._remote_turns = RemoteTurns()
         self._remote_reply_active: bool = False
         self._started_epoch: float = time.time()
         self._capture_restart_retry_backoff: float = 3.0
@@ -2154,6 +2155,9 @@ class PerlaLivePTY:
         self._travel_lock = threading.Lock()
         if self.telegram_bridge is not None:
             self.telegram_bridge.travel_mode.on_change = self._on_travel_mode_change
+            self.telegram_bridge.main_chat_name = self._main_chat_name
+            # Started without a terminal, Perla has no `agy`/`claude`: every answer is the backup's
+            self.telegram_bridge.main_chat_expected = self.headless
         proactive_brain: Optional[Any] = (
             self.brain
             if self.brain is not None
@@ -3696,6 +3700,11 @@ class PerlaLivePTY:
             logger.warning("AudioCapture restart failed (%s): %s", reason, exc)
             log_event("capture_restart_failed", level="WARNING", reason=reason, error=str(exc))
             return False
+
+    def _main_chat_name(self) -> str:
+        if self.headless:
+            return (self.config.gateway.active_backend or "agy").strip().lower()
+        return self.backend
 
     def _on_travel_mode_change(self, enabled: bool) -> None:
         """Travel mode pauses the voice pipeline (mic/wake/STT); only undo a mute that travel mode made."""
@@ -6060,19 +6069,19 @@ class PerlaLivePTY:
         text: str,
         timeout: float = 90.0,
         cancel_event: Optional[threading.Event] = None,
+        on_late: Optional[Callable[[str], None]] = None,
     ) -> tuple[bool, str]:
-        """Thread-safe remote query injector routing a Telegram turn into the live `agy` PTY.
+        """Type a Telegram question into the live `agy`/`claude` PTY and wait for the turn's final answer.
 
-        Serializes concurrent remote queries via ``self._remote_agy_lock``, captures the next
-        ``PLANNER_RESPONSE`` from ``transcript.jsonl`` without enqueuing laptop speaker TTS,
-        supports cooperative cancellation via ``cancel_event``, and returns ``(False, reason)``
-        on timeout/cancel/unavailability so Telegram falls back or terminates promptly.
+        Questions are typed one at a time (``self._remote_agy_lock``) and never spoken on the laptop.
+        Returns ``(False, reason)`` on timeout, cancel or failure, so Telegram can say so. After a
+        timeout the CLI may still be working: its answer then goes to ``on_late``, once.
         """
         clean = _sanitize_pty_prompt(text)
         if not clean:
             return (False, "Empty query")
         if cancel_event is not None and cancel_event.is_set():
-            return (False, "agy query cancelled")
+            return (False, CANCELLED)
         if not self._is_agy_pty_active():
             return (False, "agy PTY not active")
         if self.backend == "agy" and self._resolve_agy_transcript_path() is None:
@@ -6083,10 +6092,10 @@ class PerlaLivePTY:
         acquired = False
         while not self._stop_event.is_set():
             if cancel_event is not None and cancel_event.is_set():
-                return (False, "agy query cancelled")
+                return (False, CANCELLED)
             remaining = deadline - time.monotonic()
             if remaining <= 0.0:
-                return (False, "agy session timeout/unavailable")
+                return (False, BUSY)
             if self._remote_agy_lock.acquire(timeout=min(0.1, remaining)):
                 acquired = True
                 break
@@ -6095,56 +6104,39 @@ class PerlaLivePTY:
 
         try:
             if cancel_event is not None and cancel_event.is_set():
-                return (False, "agy query cancelled")
+                return (False, CANCELLED)
             if not self._is_agy_pty_active():
                 return (False, "agy PTY not active")
 
-            with self._remote_reply_lock:
-                self._remote_reply_text = ""
-                self._remote_reply_event.clear()
-                self._remote_reply_active = True
-
+            question = self._remote_turns.ask(clean, on_late=on_late)
+            self._remote_reply_active = True
             cancelled = False
             try:
                 # Subtle non-intrusive HUD indicator (no laptop speaker audio!)
                 self._hud("thinking", f"Perla · Telegram → {self.backend}", clean[:80])
-                self._inject_prompt(f"[Telegram] {clean}")
-
-                got_reply = False
-                while not self._stop_event.is_set():
+                self._inject_prompt(f"{TELEGRAM_TAG} {clean}")
+                while not self._stop_event.is_set() and time.monotonic() < deadline:
                     if cancel_event is not None and cancel_event.is_set():
                         cancelled = True
                         break
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0.0:
+                    if question.event.wait(timeout=0.1):
                         break
-                    if self._remote_reply_event.wait(timeout=min(0.1, remaining)):
-                        got_reply = True
-                        break
-
-                with self._remote_reply_lock:
-                    reply = self._remote_reply_text.strip()
-                    self._remote_reply_active = False
-                    self._remote_reply_text = ""
-                    self._remote_reply_event.clear()
             except Exception as exc:
-                with self._remote_reply_lock:
-                    self._remote_reply_active = False
-                    self._remote_reply_text = ""
-                    self._remote_reply_event.clear()
+                self._remote_turns.stop_waiting(question, keep=False)
                 return (False, f"agy inject failed: {exc}")
             finally:
-                with self._remote_reply_lock:
-                    self._remote_reply_active = False
-                    self._remote_reply_text = ""
-                    self._remote_reply_event.clear()
+                self._remote_reply_active = False
 
             if cancelled or (cancel_event is not None and cancel_event.is_set()):
-                return (False, "agy query cancelled")
+                self._remote_turns.stop_waiting(question, keep=False)
+                return (False, CANCELLED)
             if self._stop_event.is_set():
                 return (False, "agy session shutting down")
-            if not got_reply or not reply or is_agy_failure_response(reply):
-                return (False, "agy session timeout/unavailable")
+            reply = self._remote_turns.stop_waiting(question).strip()
+            if not reply:
+                return (False, NO_ANSWER if question.event.is_set() else TIMED_OUT)
+            if is_agy_failure_response(reply):
+                return (False, reply)
 
             if not self._muted_event.is_set():
                 self._hud("idle", "Perla · Ready", f"Telegram replied via {self.backend}")
@@ -7847,6 +7839,71 @@ class PerlaLivePTY:
             drill_card_id=card_id,
         )
 
+    def _note_local_turn(self, turn: TurnFollower) -> None:
+        if not turn.remote:
+            with self._inflight_lock:
+                self._pty_cancel_grace_until = 0.0
+
+    def _in_cancel_grace(self) -> bool:
+        with self._inflight_lock:
+            return time.monotonic() < self._pty_cancel_grace_until
+
+    def _on_claude_record(self, turn: TurnFollower, entry: dict[str, Any], content: str) -> None:
+        """Handle one record of Claude's transcript; `content` is its new reply text, if any."""
+        prompt = extract_claude_user_prompt(entry)
+        if prompt:
+            turn.start(prompt)
+            turn.answered = _answered_by(prompt)
+            self._note_local_turn(turn)
+            return
+        queued = extract_claude_queued_prompt(entry)
+        if queued:
+            turn.join(queued)
+            queued_answer = _answered_by(queued)
+            if queued_answer is not None:
+                turn.answered = queued_answer
+        is_final = is_claude_turn_end(entry)
+        if not content:
+            # The last message can start with a text-free "thinking" record, so that is not the end
+            if is_final and entry.get("type") == "system":
+                turn.finish()
+            return
+        message = entry.get("message")
+        message_id = str(message.get("id") or "") if isinstance(message, dict) else ""
+        if turn.add(content, final=is_final, message_id=message_id) or self._in_cancel_grace():
+            return
+        self._speak_turn_reply(content, turn.answered, is_final=is_final)
+
+    def _agy_turn_at(self, transcript: Path, pos: int) -> TurnFollower:
+        """Start following an `agy` chat at `pos`, knowing what was asked just before that."""
+        asked = agy_last_prompt(transcript, pos)
+        turn = TurnFollower(self._remote_turns, may_guess=not asked)
+        if TELEGRAM_TAG in asked and self._remote_turns.is_open(asked):
+            turn.start(asked)
+        return turn
+
+    def _on_agy_record(self, turn: TurnFollower, entry: dict[str, Any]) -> None:
+        """Handle one record of `agy`'s transcript."""
+        kind = entry.get("type")
+        if kind == "USER_INPUT":
+            prompt = str(entry.get("content") or "")
+            turn.start(prompt)
+            turn.answered = _answered_by(prompt)
+            self._note_local_turn(turn)
+            return
+        content = (entry.get("content") or "").strip() if kind == "PLANNER_RESPONSE" else ""
+        if not content:
+            return
+        is_final = not entry.get("tool_calls") and entry.get("status", "DONE") == "DONE"
+        if turn.add(content, final=is_final):
+            return
+        if self._in_cancel_grace():
+            logger.debug("Ignoring stale aborted PTY response during supersede grace")
+        elif turn.remote is None:
+            self._process_pty_assistant_reply(content)
+        else:
+            self._speak_turn_reply(content, turn.answered, is_final=is_final)
+
     def _transcript_watcher(self) -> None:
         """Tail `agy` transcript.jsonl or `claude` session JSONL from EOF and queue new replies for TTS."""
         if self.is_standalone:
@@ -7868,47 +7925,11 @@ class PerlaLivePTY:
                 ),
                 ignore_before=self._started_epoch,
             )
-            # Per session file: whether the latest user turn is a remote [Telegram] turn,
-            # and the newest assistant text seen in that remote turn.
-            turn_is_remote: dict[Path, bool] = {}
-            remote_reply_text: dict[Path, str] = {}
-            # What the latest user turn answered; None for any other turn
-            turn_answered: dict[Path, Optional[int | str]] = {}
+            turns: dict[Path, TurnFollower] = {}
             while not self._stop_event.is_set():
                 for fp, entry, content in watcher.poll_records():
-                    prompt = extract_claude_user_prompt(entry)
-                    if prompt:
-                        turn_answered[fp] = _answered_by(prompt)
-                        turn_is_remote[fp] = "[Telegram]" in prompt
-                        remote_reply_text.pop(fp, None)
-                        if not turn_is_remote[fp]:
-                            with self._inflight_lock:
-                                self._pty_cancel_grace_until = 0.0
-                        continue
-                    if turn_is_remote.get(fp):
-                        # Never leak remote Telegram replies to laptop speakers; hand the final one back
-                        if content:
-                            remote_reply_text[fp] = content
-                        if is_claude_turn_end(entry) and remote_reply_text.get(fp):
-                            reply = remote_reply_text.pop(fp)
-                            with self._remote_reply_lock:
-                                if self._remote_reply_active:
-                                    self._remote_reply_text = reply
-                                    self._remote_reply_active = False
-                                    self._remote_reply_event.set()
-                        continue
-                    queued_answer = _answered_by(extract_claude_queued_prompt(entry))
-                    if queued_answer is not None:
-                        turn_answered[fp] = queued_answer
-                    if not content:
-                        continue
-                    with self._inflight_lock:
-                        in_cancel_grace = time.monotonic() < self._pty_cancel_grace_until
-                    if in_cancel_grace:
-                        continue
-                    self._speak_turn_reply(
-                        content, turn_answered.get(fp), is_final=is_claude_turn_end(entry)
-                    )
+                    turn = turns.setdefault(fp, TurnFollower(self._remote_turns))
+                    self._on_claude_record(turn, entry, content)
                 time.sleep(0.25)
             return
 
@@ -7919,11 +7940,7 @@ class PerlaLivePTY:
         next_chat_check = 0.0
         # Whatever a chat said before this moment was not said to Perla
         not_ours_before = self._started_epoch
-        # Track whether the latest USER_INPUT belongs to a remote [Telegram] turn (True),
-        # a local voice/terminal turn (False), or hasn't been seen yet (None).
-        current_turn_is_remote: Optional[bool] = None
-        # What the latest user turn answered; None for any other turn
-        turn_answered: Optional[int | str] = None
+        turn = TurnFollower(self._remote_turns)
 
         while not self._stop_event.is_set():
             if time.monotonic() >= next_chat_check:
@@ -7933,7 +7950,7 @@ class PerlaLivePTY:
                     self._use_agy_transcript(live)
                     transcript = live
                     pos = agy_offset_since(live, not_ours_before)
-                    current_turn_is_remote = turn_answered = None
+                    turn = self._agy_turn_at(live, pos)
                 not_ours_before = checked_at
                 next_chat_check = time.monotonic() + _AGY_CHAT_CHECK_SEC
             if transcript is None:
@@ -7944,6 +7961,7 @@ class PerlaLivePTY:
                     continue
                 # Start from end of existing transcript so we don't speak old history
                 pos = transcript.stat().st_size if transcript.exists() else 0
+                turn = self._agy_turn_at(transcript, pos)
             if transcript.exists():
                 try:
                     size = transcript.stat().st_size
@@ -7967,46 +7985,7 @@ class PerlaLivePTY:
                                     entry = json.loads(line)
                                 except json.JSONDecodeError:
                                     continue
-                                entry_type = entry.get("type")
-                                if entry_type == "USER_INPUT":
-                                    u_content = str(entry.get("content") or "")
-                                    current_turn_is_remote = "[Telegram]" in u_content
-                                    turn_answered = _answered_by(u_content)
-                                    if not current_turn_is_remote:
-                                        with self._inflight_lock:
-                                            self._pty_cancel_grace_until = 0.0
-                                    continue
-                                if entry_type == "PLANNER_RESPONSE":
-                                    content = (entry.get("content") or "").strip()
-                                    if not content:
-                                        continue
-                                    captured_remote = False
-                                    with self._remote_reply_lock:
-                                        if self._remote_reply_active and current_turn_is_remote is not False:
-                                            self._remote_reply_text = content
-                                            self._remote_reply_active = False
-                                            self._remote_reply_event.set()
-                                            captured_remote = True
-                                    if captured_remote:
-                                        # Route back to Telegram waiter without blaring laptop speakers
-                                        continue
-                                    if current_turn_is_remote is True:
-                                        # Never leak late/multi-step remote Telegram replies to laptop speakers
-                                        continue
-                                    with self._inflight_lock:
-                                        in_cancel_grace = time.monotonic() < self._pty_cancel_grace_until
-                                    if in_cancel_grace:
-                                        logger.debug(
-                                            "Ignoring stale aborted PTY response during supersede grace"
-                                        )
-                                        continue
-                                    if current_turn_is_remote is None:
-                                        self._process_pty_assistant_reply(content)
-                                        continue
-                                    is_final = not entry.get("tool_calls") and entry.get(
-                                        "status", "DONE"
-                                    ) == "DONE"
-                                    self._speak_turn_reply(content, turn_answered, is_final=is_final)
+                                self._on_agy_record(turn, entry)
                 except OSError:
                     pass
             time.sleep(0.25)

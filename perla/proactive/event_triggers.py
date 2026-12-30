@@ -593,8 +593,11 @@ def register_terminal_callbacks(
 
         prompt = _format_terminal_debug_prompt(payload, target="agy")
         reply_text: Optional[str] = None
-        responder = agy_responder if agy_responder is not None else getattr(bridge, "agy_responder", None)
-        if responder is not None:
+        bridge_responder = getattr(bridge, "agy_responder", None)
+        responder = agy_responder if agy_responder is not None else bridge_responder
+        # The bridge asks the same CLI itself (below), and labels a backup answer
+        bridge_asks = responder == bridge_responder and hasattr(bridge, "_answer_prompt_with_llm")
+        if responder is not None and not bridge_asks:
             try:
                 ok, out = responder(prompt)
                 if ok and (out or "").strip():

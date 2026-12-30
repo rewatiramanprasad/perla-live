@@ -88,3 +88,22 @@ def agy_offset_since(transcript: Path, since: float) -> int:
     except OSError:
         return offset
     return offset
+
+
+def agy_last_prompt(transcript: Path, end: int) -> str:
+    """Return the last thing the user asked before byte `end`, or "" if there is nothing."""
+    prompt = ""
+    try:
+        with open(transcript, "rb") as f:
+            for raw_line in f.read(max(0, end)).splitlines():
+                if b"USER_INPUT" not in raw_line:
+                    continue
+                try:
+                    entry = json.loads(raw_line)
+                except ValueError:
+                    continue
+                if isinstance(entry, dict) and entry.get("type") == "USER_INPUT":
+                    prompt = str(entry.get("content") or "")
+    except OSError:
+        return prompt
+    return prompt

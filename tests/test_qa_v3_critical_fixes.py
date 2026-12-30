@@ -805,7 +805,7 @@ class TestBug11TelegramDocIsolationAndChunkedPtyWrite:
                     },
                 }
             )
-            assert reply == "Safe isolated summary"
+            assert reply.startswith("ℹ️ Backup ka jawab (agy ka nahi)") and reply.endswith("\n\nSafe isolated summary")
             assert agy_calls == []
             assert len(brain_calls) == 1
         finally:
