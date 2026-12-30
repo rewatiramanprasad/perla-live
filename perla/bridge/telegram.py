@@ -50,6 +50,7 @@ from perla.actions.shell_hook import ShellEventWatcher
 from perla.brain import BrainTurnResult, StandaloneBrain
 from perla.brain.providers import DEFAULT_SECRETS_PATH, resolve_api_key
 from perla.brain.tools import BrainToolRegistry
+from perla.bridge.held_messages import FULL_BATCH, HeldMessages, ServerClock
 from perla.bridge.hitl_bridge import (
     ApprovalTicket,
     RemoteApprovalBroker,
@@ -1153,6 +1154,7 @@ class TelegramHTTPClient:
         self._base_url = base_url.rstrip("/")
         self._resp_lock = threading.Lock()
         self._active_resps: set[Any] = set()
+        self.server_clock = ServerClock()
 
     def abort_active(self) -> None:
         """Interrupt all in-flight HTTP responses so stop() returns promptly."""
@@ -1191,6 +1193,7 @@ class TelegramHTTPClient:
         timeout: float = 35.0,
     ) -> Any:
         body = json.dumps(payload or {}).encode("utf-8")
+        asked_at = self.server_clock.steady()
         req = urllib.request.Request(
             self._api_url(method),
             data=body,
@@ -1206,6 +1209,9 @@ class TelegramHTTPClient:
                 finally:
                     with self._resp_lock:
                         self._active_resps.discard(resp)
+                headers = getattr(resp, "headers", None)
+                if headers is not None:
+                    self.server_clock.note(headers.get("Date"), took=self.server_clock.steady() - asked_at)
         except (
             urllib.error.URLError,
             http.client.HTTPException,
@@ -2066,6 +2072,7 @@ class TelegramBridge:
         laptop_control: bool = False,
         travel_min_battery: int = 20,
         travel_quit_apps: Optional[list[str]] = None,
+        max_message_age_minutes: float = 10,
         _owns_brain: bool = False,
     ) -> None:
         env_token, env_chat = resolve_telegram_credentials(
@@ -2128,6 +2135,12 @@ class TelegramBridge:
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
         self._offset: int = 0
+        api_clock = getattr(self.api, "server_clock", None)
+        self.held = HeldMessages(
+            max_age_seconds=float(max_message_age_minutes) * 60.0,
+            clock=api_clock if isinstance(api_clock, ServerClock) else ServerClock(),
+        )
+        self._last_poll_at: Optional[float] = None
         self.laptop_control: Optional[LaptopControl] = LaptopControl() if laptop_control else None
         self.travel_mode = TravelMode(
             notify=self._notify_owner, min_battery=travel_min_battery, quit_apps=travel_quit_apps
@@ -4506,8 +4519,11 @@ class TelegramBridge:
         except Exception as exc:
             logger.debug("Telegram chat history write failed: %s", redact_secrets(str(exc)))
 
-    def handle_update(self, update: dict[str, Any]) -> Optional[str]:
-        """Process a single Telegram update dict with strict whitelist enforcement."""
+    def handle_update(self, update: dict[str, Any], *, confirmed: bool = False) -> Optional[str]:
+        """Process a single Telegram update dict with strict whitelist enforcement.
+
+        A message that waited too long is held, unless the user has `confirmed` it.
+        """
         if not isinstance(update, dict):
             return None
 
@@ -4541,6 +4557,10 @@ class TelegramBridge:
             )
             return None
 
+        if not confirmed and self.held.is_old(msg):
+            self.held.hold(update)
+            return None
+
         incoming_text: str = ""
         reply_text: Optional[str] = None
         route: str = "local"
@@ -4551,12 +4571,18 @@ class TelegramBridge:
         try:
             if isinstance(msg.get("text"), str) and msg["text"].strip():
                 incoming_text = msg["text"].strip()
-                reply_text, route = self._handle_text_with_async_support(
-                    incoming_text,
-                    chat_id=chat_id,
-                    _promoted_job_ids=promoted_jobs,
-                    _reply_markup_out=reply_markup_holder,
-                )
+                old_message = self.held.take(incoming_text)
+                if old_message is not None and old_message[0] is not None:
+                    return self.handle_update(old_message[0], confirmed=True)
+                if old_message is not None:
+                    reply_text = old_message[1]
+                else:
+                    reply_text, route = self._handle_text_with_async_support(
+                        incoming_text,
+                        chat_id=chat_id,
+                        _promoted_job_ids=promoted_jobs,
+                        _reply_markup_out=reply_markup_holder,
+                    )
             elif isinstance(msg.get("voice"), dict) and msg["voice"].get("file_id"):
                 is_voice = True
                 file_id = str(msg["voice"]["file_id"])
@@ -4930,14 +4956,47 @@ class TelegramBridge:
         if not self.is_configured or self.api is None:
             return 0
         updates = self.api.get_updates(offset=self._offset, timeout=self.poll_timeout)
+        # Button presses carry no time. After a long gap (the Mac slept) they may be just as old
+        now = self.held.clock.steady()
+        long_gap = self._last_poll_at is not None and now - self._last_poll_at > self.held.max_age_seconds
+        self._last_poll_at = now
+        old_buttons = 0
         handled = 0
         for upd in updates:
             upd_id = upd.get("update_id")
             if isinstance(upd_id, int):
                 self._offset = max(self._offset, upd_id + 1)
+            if long_gap and self._is_owner_button(upd):
+                old_buttons += 1
+                continue
             if self.handle_update(upd) is not None:
                 handled += 1
+        self._tell_what_was_held(old_buttons, more_coming=len(updates) >= FULL_BATCH)
         return handled
+
+    def _is_owner_button(self, update: dict[str, Any]) -> bool:
+        button = update.get("callback_query")
+        return isinstance(button, dict) and is_authorized_callback(button, self.allowed_chat_id)
+
+    def _tell_what_was_held(self, old_buttons: int, *, more_coming: bool) -> None:
+        """Send one message about everything that was too old to run."""
+        notes = [] if more_coming else [self.held.summary()]
+        if old_buttons:
+            notes.append(
+                "Button laptop ke sote waqt dabaya gaya tha, isliye maine kuch nahi kiya. "
+                "Zaroorat ho toh dobara dabao."
+            )
+        text = "\n\n".join(note for note in notes if note)
+        if not text:
+            return
+        try:
+            self._notify_owner(text)
+        except Exception as exc:  # held messages are mentioned again after the next poll
+            log_event("telegram_held_notice_failed", level="WARNING", error=redact_secrets(str(exc)))
+            return
+        log_event("telegram_old_updates_held", buttons=old_buttons)
+        if not more_coming:
+            self.held.told()
 
     def _poll_loop(self) -> None:
         log_event("telegram_bridge_started", voice_replies=self.voice_replies)
@@ -5255,6 +5314,7 @@ def build_bridge_from_config(
         laptop_control=tg_cfg.laptop_control,
         travel_min_battery=tg_cfg.travel_min_battery,
         travel_quit_apps=list(tg_cfg.travel_quit_apps or []),
+        max_message_age_minutes=tg_cfg.max_message_age_minutes,
         _owns_brain=owns_brain,
     )
 

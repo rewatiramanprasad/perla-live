@@ -340,6 +340,9 @@ bridge:
       - "~/Desktop"
       - "~/Downloads"
     max_outbound_file_mb: 45
+    # A message older than this (for example, sent while the Mac slept) does not run by itself.
+    # Perla names it once, and 'purana chalao <number>' runs it. 1 to 1440 minutes.
+    max_message_age_minutes: 10
 
 dashboard:
   # Zero-dependency localhost-only Visual Control Center (strictly 127.0.0.1, never 0.0.0.0).

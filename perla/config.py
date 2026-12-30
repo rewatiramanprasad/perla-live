@@ -549,9 +549,14 @@ class TelegramBridgeConfig:
     laptop_control: bool = False
     travel_min_battery: int = 20
     travel_quit_apps: list[str] = field(default_factory=list)
+    max_message_age_minutes: int = 10
 
     def __post_init__(self) -> None:
         self.inline_controls = True if self.inline_controls is None else bool(self.inline_controls)
+        try:
+            self.max_message_age_minutes = max(1, min(1440, int(self.max_message_age_minutes)))
+        except (TypeError, ValueError):
+            self.max_message_age_minutes = 10
         try:
             self.approval_timeout_seconds = (
                 120
