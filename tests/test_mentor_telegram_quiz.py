@@ -603,41 +603,44 @@ class TestProactiveSchedulerMentorHooks:
         )
 
         # 1. Morning Briefing appends crisp Revision Radar line when due > 0
-        # Use dates after seeded due_at (e.g. next week: Wed 2026-12-30, Thu 2026-12-31, Sun 2027-01-03)
+        # New cards are due from the real current time, so use a Wednesday at least a week from now
+        start = datetime.now(timezone.utc) + timedelta(days=7)
+        wednesday = (start + timedelta(days=(2 - start.weekday()) % 7)).replace(minute=0, second=0, microsecond=0)
+        thursday = wednesday + timedelta(days=1)
+        sunday = wednesday + timedelta(days=4)
         briefing = scheduler.build_morning_briefing(
-            now=datetime(2026, 12, 30, 8, 0, tzinfo=timezone.utc)
+            now=wednesday.replace(hour=8)
         )
         assert "Revision Radar:" in briefing
         assert "/quiz" in briefing
 
         # 2. Before 09:30 on Wednesday -> daily quiz does NOT fire
-        scheduler.tick(now=datetime(2026, 12, 30, 9, 0, tzinfo=timezone.utc))
+        scheduler.tick(now=wednesday.replace(hour=9))
         assert len(pushes) == 0
 
         # 3. At 09:35 on Wednesday -> daily quiz fires ONCE with inline buttons
-        scheduler.tick(now=datetime(2026, 12, 30, 9, 35, tzinfo=timezone.utc))
+        scheduler.tick(now=wednesday.replace(hour=9, minute=35))
         assert len(pushes) == 1
         assert "Micro-Quiz" in pushes[0][0]
         assert pushes[0][1] is not None and "inline_keyboard" in pushes[0][1]
 
         # 4. Second tick same day -> deduped (does NOT fire again)
-        scheduler.tick(now=datetime(2026, 12, 30, 14, 0, tzinfo=timezone.utc))
+        scheduler.tick(now=wednesday.replace(hour=14))
         assert len(pushes) == 1
 
         # 5. Next day (Thursday 09:40) -> daily quiz fires again
-        scheduler.tick(now=datetime(2026, 12, 31, 9, 40, tzinfo=timezone.utc))
+        scheduler.tick(now=thursday.replace(hour=9, minute=40))
         assert len(pushes) == 2
 
         # 6. Sunday 10:15 -> fires daily quiz AND weekly radar + syncs vault
-        # (2027-01-03 is a Sunday)
-        scheduler.tick(now=datetime(2027, 1, 3, 10, 15, tzinfo=timezone.utc))
+        scheduler.tick(now=sunday.replace(hour=10, minute=15))
         assert len(pushes) == 4
         weekly_texts = [t for t, _m in pushes if "Weekly Senior SWE Weakness Radar" in t]
         assert len(weekly_texts) == 1
         assert (tmp_path / "vault" / "mentor" / "weakness_radar.md").is_file()
 
         # 7. Second tick same Sunday -> weekly radar deduped!
-        scheduler.tick(now=datetime(2027, 1, 3, 15, 0, tzinfo=timezone.utc))
+        scheduler.tick(now=sunday.replace(hour=15))
         weekly_texts_after = [t for t, _m in pushes if "Weekly Senior SWE Weakness Radar" in t]
         assert len(weekly_texts_after) == 1
 
