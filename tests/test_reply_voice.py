@@ -20,6 +20,7 @@ from perla.live_pty import PerlaLivePTY, _PrefetchedClauseStream
 from perla.tts.edge_tts_engine import EdgeTTSEngine
 from perla.tts.reply_voice import ReplyVoice, unheard_text
 from perla.ui.guided_tour import GuidedBeat, GuidedStep, GuidedTeachingRunner
+from tests import test_voice_gapless_dsp as gapless
 from tests.test_hinglish_speaking_glowup import _generate_real_mp3_bytes
 from tests.test_voice_gapless_dsp import _install_capturing_callback_sd
 from tests.test_voice_v5_integration import _make_app
@@ -161,6 +162,8 @@ class _Rig:
 @pytest.fixture(params=["one device stream", "one stream per clause"])
 def rig(request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     _install_capturing_callback_sd(monkeypatch)
+    # Let the fake sound card play much faster than real time
+    monkeypatch.setattr(gapless, "time", types.SimpleNamespace(sleep=lambda _s: time.sleep(0.00005)))
     monkeypatch.setattr("perla.live_pty.is_using_builtin_speakers", lambda: False)
     monkeypatch.setattr("perla.live_pty.sys.platform", "darwin")
     app = _make_app(tmp_path)

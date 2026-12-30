@@ -79,7 +79,7 @@ class TestQwen3ProgressiveStreaming:
         assert kw["temperature"] == pytest.approx(0.6)
         assert kw["top_p"] == pytest.approx(0.85)
         assert kw["repetition_penalty"] == pytest.approx(1.08)
-        assert kw["max_tokens"] == 96
+        assert kw["max_tokens"] == qwen3_mod._estimate_max_tokens("Single sentence streaming test.")
         assert kw["verbose"] is False
         assert kw["lang_code"] == "auto"
 
@@ -550,23 +550,15 @@ class TestQwen3SignatureCompatibility:
         assert kw == {"lang_code": "auto"}
 
     def test_estimate_max_tokens_bounds(self) -> None:
-        # Empty / whitespace / short 1-word clip -> clamped to floor 96 (8s at 12Hz)
-        assert qwen3_mod._estimate_max_tokens("") == 96
-        assert qwen3_mod._estimate_max_tokens("   ") == 96
-        assert qwen3_mod._estimate_max_tokens("Free.") == 96
-        assert qwen3_mod._estimate_max_tokens("   Free.   ") == 96
-        assert qwen3_mod._estimate_max_tokens("a" * 34) == 96
+        # One word: under 3 s at 12.5 tokens per second (it used to be allowed 8 s of repeats)
+        assert qwen3_mod._estimate_max_tokens("Free.") <= 3 * 12.5
+        assert qwen3_mod._estimate_max_tokens("   Free.   ") == qwen3_mod._estimate_max_tokens("Free.")
 
-        # Medium sentence -> proportional ceil(len * 2.8)
-        assert qwen3_mod._estimate_max_tokens("a" * 35) == 98
+        # A sentence of 64 letters takes about 4.5 s to say; keep at least twice that
         medium = "The server is free right now and ready to run your training job."
-        assert len(medium) == 64
-        assert qwen3_mod._estimate_max_tokens(medium) == 180
-        assert qwen3_mod._estimate_max_tokens("a" * 100) == 280
-        assert qwen3_mod._estimate_max_tokens("a" * 171) == 479
+        assert 9 * 12.5 <= qwen3_mod._estimate_max_tokens(medium) < 180
 
-        # Very long text -> capped at ceiling 480 (40s at 12Hz)
-        assert qwen3_mod._estimate_max_tokens("a" * 172) == 480
+        # Very long text -> capped at 480 tokens
         assert qwen3_mod._estimate_max_tokens("a" * 500) == 480
 
     def test_build_generate_kwargs_max_tokens_and_max_new_tokens_handling(
@@ -575,7 +567,6 @@ class TestQwen3SignatureCompatibility:
         _patch_clear_cache(monkeypatch)
         sample = "This is a medium length sentence for proportional token capping."
         expected = qwen3_mod._estimate_max_tokens(sample)
-        assert expected == 180
 
         base_args = dict(
             text=sample,
@@ -659,7 +650,7 @@ class TestQwen3SignatureCompatibility:
         eng._model = _CappedModel()
         list(eng.synthesize_stream("Free."))
         list(eng.synthesize_stream(sample))
-        assert captured_caps == [96, 180]
+        assert captured_caps == [qwen3_mod._estimate_max_tokens("Free."), expected]
 
 
 class TestRomanHinglishDualScript:

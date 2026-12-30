@@ -539,6 +539,7 @@ Say `"diagnostics chalao"`, `"audio check karo"`, or `"run diagnostics"` anytime
   - **True Chunk-Streaming Qwen3-TTS — Perla Voice v4 (`tts.engine: "qwen3"`)**: 100% offline Apple Silicon MLX synthesis with true chunk streaming (`qwen3_streaming_interval: 0.5`), automatic model reload after idle unload, Dual-Script Roman-Hinglish pre-processor (`qwen3_dual_script_hinglish: true`), **28 Hinglish homograph disambiguators + speech entity normalizer**, proportional **anti-loop `max_tokens` cap**, MLX-safe post-synthesis **idle-window prefetch**, and `perla/utils/stdio_guard.py` PTY/TUI protection. Pairs with **[Perla Voice v4 (Cute Swara Edition)](https://huggingface.co/ramanprasad/perla-qwen3-tts-0.6b-hinglish)** (8-bit: `TTFA ~245ms`, `RTF ~0.49x`; 4-bit: `TTFA ~221ms`, `RTF ~0.43x`; open dataset [`ramanprasad/perla-hinglish-cute-swara-tts-v4`](https://huggingface.co/datasets/ramanprasad/perla-hinglish-cute-swara-tts-v4)).
   - **Kokoro Multi-Lang Hindi (`tts.engine: "kokoro"`)**: Lightweight offline ONNX voices including Hindi presets `hf_alpha` and `hf_beta`.
   - **Sarvam AI Bulbul (`tts.engine: "sarvam"`, optional)**: High-naturalness Indian voice synthesis via `SARVAM_API_KEY` in `~/.perla/secrets.env`, with instant silent failover to Edge-TTS if rate-limited or offline.
+- **Voice check**: `python -m perla.tts.voice_check --engine edge --out ~/Desktop/voice-check` makes and times a fixed set of Hinglish sentences and keeps them as WAV files. It never plays a sound.
 
 ### 19. Perla Voice-First Orchestrator (Phase 1 & 2)
 

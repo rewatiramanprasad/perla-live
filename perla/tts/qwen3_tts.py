@@ -20,6 +20,7 @@ from perla.stt.whisper_mlx import (
     configure_mlx_cache_limit,
 )
 from perla.tts.hinglish_words import MORE_HINDI_WORDS, MORE_HOMOGRAPHS
+from perla.tts.loop_guard import guard, longest_speech_seconds
 from perla.tts.speech_text import Script, prepare_speech_text
 from perla.tts.text_cleaner import normalize_speech_entities, split_sentences
 from perla.utils.stdio_guard import suppress_library_stdio
@@ -3797,14 +3798,11 @@ def to_dual_script(
 
 
 def _estimate_max_tokens(text: str) -> int:
-    """Estimate a safe proportional 12Hz codec token cap for Qwen3-TTS.
+    """Token cap for one sentence: the longest it can take to say, plus a little.
 
-    Qwen3-TTS emits 12 codec frames/sec while natural speech runs ~10-15 chars/sec
-    (~0.8-1.2 tokens/char). Scaling at 2.8 tokens/char clamped to [96, 480]
-    (8s-40s) provides ~2.5x headroom so normal speech is never clipped while
-    preventing runaway EOS-miss repetition loops (default 2048 tokens ≈ 170s).
+    The codec makes 12.5 tokens per second. 480 tokens (38 s) is the most for any text.
     """
-    return min(480, max(96, int(math.ceil(len((text or "").strip()) * 2.8))))
+    return min(480, math.ceil(longest_speech_seconds(text) * 12.5) + 4)
 
 
 def _build_generate_kwargs(
@@ -4151,9 +4149,10 @@ class Qwen3TTSEngine:
             if cancel_event is not None and cancel_event.is_set():
                 return
             spoken = self._prepare_text(sentence)
-            yield from self._stream_sentence_chunks(
+            yield from guard(
+                lambda spoken=spoken: self._stream_sentence_chunks(spoken, cancel_event=cancel_event),
                 spoken,
-                cancel_event=cancel_event,
+                lambda: cancel_event is not None and cancel_event.is_set(),
             )
 
     def synthesize(

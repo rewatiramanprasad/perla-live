@@ -676,7 +676,8 @@ class TestPTYBackchannelLifecycle:
             fast_timer = app._arm_pty_backchannel(intent="coding", delay_ms=60)
             assert fast_timer is not None
             deadline = time.monotonic() + 1.0
-            while not fast_timer.fired and time.monotonic() < deadline:
+            # The timer is marked as fired just before it plays, so wait for the clip itself
+            while not played_bc and time.monotonic() < deadline:
                 time.sleep(0.01)
             assert fast_timer.fired is True
             assert len(played_bc) == 1
