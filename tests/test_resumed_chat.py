@@ -256,6 +256,7 @@ def live_app(request, tmp_path, chats, sessions, brain_dir, held, monkeypatch):
     monkeypatch.setattr("perla.live_pty._AGY_CHAT_CHECK_SEC", 0.1)
     # Another window's chat is the most recently used one
     _agy_write(agy_session.agy_transcript_path("other"), "PLANNER_RESPONSE", "doosri window")
+    started = time.time()
     chat = _ClaudeChat(chats, sessions) if request.param == "claude" else _AgyChat(held)
 
     cfg = load_config(None)
@@ -265,7 +266,8 @@ def live_app(request, tmp_path, chats, sessions, brain_dir, held, monkeypatch):
     app.hud = MagicMock()
     app._master_fd = 1
     app._child_pid = os.getpid()
-    app._started_epoch = time.time() - 1.0
+    # Taken before the chat was opened: on a busy Mac, building `app` alone can take over a second
+    app._started_epoch = started - 1.0
     app._claude_preexisting_files = cw.snapshot_claude_session_files()
     app.mentor = MentorManager(db_path=tmp_path / "mentor.db")
     spoken: list[str] = []

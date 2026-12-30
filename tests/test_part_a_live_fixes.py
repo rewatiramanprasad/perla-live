@@ -726,8 +726,9 @@ class TestFix6StreamingPtyTTSAndStaleTurnLatency:
         app.tts = StreamingEngine()
         app.playback.play_pcm_stream = lambda it, **kw: (list(it), True)[1]  # type: ignore[method-assign]
 
-        # 1) Bogus 68-minute stale _turn_sent_ts (>180s) MUST be ignored & cleared
-        app._turn_sent_ts = time.monotonic() - 4100.0
+        # 1) Stale _turn_sent_ts (>180s) MUST be ignored & cleared. Keep it close to the limit:
+        # monotonic() counts from boot, so a big offset goes negative on a Mac that just restarted.
+        app._turn_sent_ts = time.monotonic() - 200.0
         app._turn_stt_ms = 500.0
         app._speak_text("Done.")
         assert recorded == []
