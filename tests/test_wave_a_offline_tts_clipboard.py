@@ -34,11 +34,10 @@ from perla.memory.clipboard_memory import (
 from perla.tts import sherpa_tts as sherpa_tts_mod
 from perla.tts.macos_fallback import MacOSFallbackTTS
 from perla.tts.sherpa_tts import (
-    ROMAN_HINDI_TO_DEVANAGARI,
     SherpaOfflineTTSEngine,
     discover_offline_tts_layout,
-    transliterate_hinglish_for_hindi_tts,
 )
+from perla.tts.speech_text import Script, prepare_speech_text
 from perla.utils import model_provisioner
 from perla.utils.model_provisioner import (
     ALL_NEURAL_MODELS,
@@ -313,12 +312,11 @@ class TestOfflineTTSProvisionerAndDiscovery:
         eng_ko.close()
 
     def test_roman_hindi_transliteration_preserves_tech_terms(self):
-        assert len(ROMAN_HINDI_TO_DEVANAGARI) >= 180
-
-        out = transliterate_hinglish_for_hindi_tts(
+        out = prepare_speech_text(
             "Namaste bhai, kal subah 9 baje Python FastAPI JSON server restart kar do aur "
             "https://github.com/org/repo/issues/12 ya my_config_file check kar lena, "
-            "Docker aur SQLite status batao."
+            "Docker aur SQLite status batao.",
+            Script.HINDI,
         )
         # Roman-Hindi words converted to Devanagari
         assert "नमस्ते" in out
@@ -331,7 +329,7 @@ class TestOfflineTTSProvisionerAndDiscovery:
         assert "बताओ" in out
         # English & technical tokens preserved untouched
         assert "Python" in out
-        assert "FastAPI" in out
+        assert "Fast API" in out  # from the default pronunciation file
         assert "JSON" in out
         assert "Docker" in out
         assert "SQLite" in out
@@ -340,7 +338,7 @@ class TestOfflineTTSProvisionerAndDiscovery:
 
         # Pure English sentences stay untouched (no false transliteration of "do", "so", "main", "in", "to")
         eng = "Do not modify main branch in Docker or API server."
-        assert transliterate_hinglish_for_hindi_tts(eng) == eng
+        assert prepare_speech_text(eng, Script.HINDI) == eng
 
 
 class TestOfflineTTSLivePTYIntegration:

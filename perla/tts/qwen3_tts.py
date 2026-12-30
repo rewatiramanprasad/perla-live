@@ -19,6 +19,8 @@ from perla.stt.whisper_mlx import (
     clear_mlx_cache,
     configure_mlx_cache_limit,
 )
+from perla.tts.hinglish_words import MORE_HINDI_WORDS, MORE_HOMOGRAPHS
+from perla.tts.speech_text import Script, prepare_speech_text
 from perla.tts.text_cleaner import normalize_speech_entities, split_sentences
 from perla.utils.stdio_guard import suppress_library_stdio
 
@@ -50,6 +52,8 @@ _TOKEN_RE = re.compile(r"[A-Za-z]+(?:'[A-Za-z]+)*|[\u0900-\u097f]+")
 # Multi-word Hindi verb phrases applied before single-word lookup so particles
 # like "do"/"de"/"lo"/"band"/"mat" only convert in unambiguous Hindi phrases.
 _DUAL_SCRIPT_PHRASE_MAP: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bband\s+ho\b", re.IGNORECASE), "बंद हो"),
+    (re.compile(r"\btab\s+tak\b", re.IGNORECASE), "तब तक"),
     (re.compile(r"\bband\s+kar\s+do\b", re.IGNORECASE), "बंद कर दो"),
     (re.compile(r"\bchalu\s+kar\s+do\b", re.IGNORECASE), "चालू कर दो"),
     (re.compile(r"\blaga\s+do\b", re.IGNORECASE), "लगा दो"),
@@ -2261,6 +2265,7 @@ _HOMOGRAPH_ENGLISH_COLLOCATIONS: dict[str, tuple[frozenset[str], frozenset[str]]
 # Every Tier 1 rule requires `clause_has_hindi = True` plus strict contextual checks.
 _USE_ENGLISH_PRECEDERS = frozenset(
     {
+        "ka",
         "to",
         "can",
         "will",
@@ -3507,7 +3512,13 @@ def _is_english_collocation(low: str, prev_low: str, next_low: str) -> bool:
     )
 
 
-def _convert_dual_script_clause(clause: str) -> str:
+for _word, _hindi in MORE_HINDI_WORDS.items():
+    ROMAN_HINDI_DUAL_SCRIPT_MAP.setdefault(_word, _hindi)
+for _word, _hindi in MORE_HOMOGRAPHS.items():
+    ENGLISH_HOMOGRAPH_HINDI_MAP.setdefault(_word, _hindi)
+
+
+def _convert_dual_script_clause(clause: str, keep: frozenset[str] = frozenset()) -> str:
     if not clause:
         return clause
 
@@ -3532,12 +3543,17 @@ def _convert_dual_script_clause(clause: str) -> str:
             out_parts.append(work[cursor:start])
 
         word = match.group(0)
-        if _DEVANAGARI_RE.search(word) or "'" in word or _is_preserved_identifier(word):
+        low = word.lower()
+        if (
+            _DEVANAGARI_RE.search(word)
+            or "'" in word
+            or _is_preserved_identifier(word)
+            or low in keep
+        ):
             out_parts.append(word)
             cursor = end
             continue
 
-        low = word.lower()
         prev_match = tokens[idx - 1] if idx > 0 else None
         next_match = tokens[idx + 1] if (idx + 1) < len(tokens) else None
         prev_tok = token_texts[idx - 1] if prev_match is not None else None
@@ -3727,7 +3743,7 @@ def _convert_dual_script_clause(clause: str) -> str:
     return "".join(out_parts)
 
 
-def _convert_dual_script_plain_segment(segment: str) -> str:
+def _convert_dual_script_plain_segment(segment: str, keep: frozenset[str] = frozenset()) -> str:
     if not segment:
         return segment
     parts = _CLAUSE_SPLIT_RE.split(segment)
@@ -3736,7 +3752,7 @@ def _convert_dual_script_plain_segment(segment: str) -> str:
         if i % 2 == 1:
             out.append(part)
         else:
-            out.append(_convert_dual_script_clause(part))
+            out.append(_convert_dual_script_clause(part, keep))
     return "".join(out)
 
 
@@ -3754,19 +3770,29 @@ def roman_hinglish_to_dual_script(text: str) -> str:
         return text
     if _DEVANAGARI_RE.search(text):
         return normalize_speech_entities(text)
+    return to_dual_script(text, plain_text=normalize_speech_entities)
 
+
+def to_dual_script(
+    text: str,
+    *,
+    keep: frozenset[str] = frozenset(),
+    plain_text: Callable[[str], str] = str,
+) -> str:
+    """Write the Roman-Hindi words of `text` in Devanagari, also next to words that already are.
+
+    `keep` (lower case) lists words to leave alone. `plain_text` runs on everything but links and paths.
+    """
     out_parts: list[str] = []
     cursor = 0
     for match in _PROTECTED_SPAN_RE.finditer(text):
         start, end = match.span()
         if start > cursor:
-            segment = normalize_speech_entities(text[cursor:start])
-            out_parts.append(_convert_dual_script_plain_segment(segment))
+            out_parts.append(_convert_dual_script_plain_segment(plain_text(text[cursor:start]), keep))
         out_parts.append(match.group(0))
         cursor = end
     if cursor < len(text):
-        segment = normalize_speech_entities(text[cursor:])
-        out_parts.append(_convert_dual_script_plain_segment(segment))
+        out_parts.append(_convert_dual_script_plain_segment(plain_text(text[cursor:]), keep))
     return "".join(out_parts)
 
 
@@ -3998,6 +4024,11 @@ class Qwen3TTSEngine:
         """Close Qwen3-TTS engine cleanly (idempotent)."""
         self.unload()
 
+    def _prepare_text(self, sentence: str) -> str:
+        if self.dual_script_hinglish:
+            return prepare_speech_text(normalize_speech_entities(sentence), Script.HINDI)
+        return prepare_speech_text(sentence, Script.AS_WRITTEN)
+
     def _stream_sentence_chunks(
         self,
         sentence: str,
@@ -4007,12 +4038,6 @@ class Qwen3TTSEngine:
         """Yield `(audio_f32, sample_rate)` chunk-by-chunk without holding `_lock` across `yield`."""
         if cancel_event is not None and cancel_event.is_set():
             return
-
-        spoken = (
-            roman_hinglish_to_dual_script(sentence)
-            if self.dual_script_hinglish
-            else sentence
-        )
 
         my_tid = threading.get_ident()
         gen: Any = None
@@ -4045,7 +4070,7 @@ class Qwen3TTSEngine:
 
                 kwargs = _build_generate_kwargs(
                     model.generate,
-                    text=spoken,
+                    text=sentence,
                     lang_code=self.lang_code or "auto",
                     voice=self.voice,
                     instruct=self.instruct,
@@ -4055,7 +4080,7 @@ class Qwen3TTSEngine:
                     temperature=self.temperature,
                     top_p=self.top_p,
                     repetition_penalty=self.repetition_penalty,
-                    max_tokens=_estimate_max_tokens(spoken),
+                    max_tokens=_estimate_max_tokens(sentence),
                 )
                 started = True
                 with suppress_library_stdio(logger=logger):
@@ -4125,8 +4150,9 @@ class Qwen3TTSEngine:
         for sentence in sentences:
             if cancel_event is not None and cancel_event.is_set():
                 return
+            spoken = self._prepare_text(sentence)
             yield from self._stream_sentence_chunks(
-                sentence,
+                spoken,
                 cancel_event=cancel_event,
             )
 

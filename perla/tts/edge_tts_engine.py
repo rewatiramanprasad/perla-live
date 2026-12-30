@@ -30,7 +30,7 @@ from xml.sax.saxutils import escape as xml_escape
 
 import numpy as np
 
-from perla.stt.whisper_mlx import devanagari_to_roman
+from perla.tts.speech_text import Script, prepare_speech_text
 from perla.tts.text_cleaner import apply_tts_pronunciation_lexicon
 
 logger = logging.getLogger(__name__)
@@ -646,16 +646,12 @@ class EdgeTTSEngine:
     def resolve_voice_and_text(self, text: str, voice: Optional[str] = None) -> tuple[str, str]:
         """Pick the voice (unless the reply already has one) and write the text in the script it reads."""
         voice = voice or self.choose_voice(text)
-        spoken_text = text
         if voice.startswith("en-IN-"):
-            # Indian-English voices cannot read Devanagari, so a stray Hindi word goes in Roman letters
-            spoken_text = devanagari_to_roman(spoken_text)
-            if spoken_text:
-                spoken_text = apply_tts_pronunciation_lexicon(
-                    spoken_text,
-                    include_hinglish=True,
-                    include_dev_terms=True,
-                )
+            spoken_text = prepare_speech_text(text, Script.ROMAN, respell=apply_tts_pronunciation_lexicon)
+        elif voice.startswith("hi-IN-"):
+            spoken_text = prepare_speech_text(text, Script.HINDI)
+        else:
+            spoken_text = prepare_speech_text(text, Script.AS_WRITTEN)
         return voice, spoken_text
 
     def _synthesize_via_save_fallback(

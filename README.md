@@ -942,6 +942,8 @@ All runtime settings live in [`config.yaml`](config.yaml) and **hot-reload autom
 | `~/.perla/models/` | Local neural voice pack (`perla-doctor --setup-models`) and optional local Apple Silicon MLX Hinglish Voice (`Perla Voice v4` 8-bit/4-bit) & Ears (`Perla Ears v1`) models |
 | `~/.perla/active_tour_context.json` | Live Universal Visual Tutor step state enabling `Hold ⌥Space` Amber Doubt Mode context handoff |
 | `~/.perla/voice_ref.wav` | Optional 10-second reference clip for offline Chatterbox Multilingual MLX voice cloning |
+| `~/.perla/pronunciations.yaml` | Optional: how names and terms are said, one `word: how to say it` per line (examples in `perla/tts/pronunciations.yaml`; used from the next sentence) |
+| `~/.perla/speaker.lock` | Lets only one Perla process speak at a time; free again as soon as its holder ends |
 | `~/.perla/keywords.txt` | Plain-text zero-training `sherpa-onnx` KWS keywords (`wake` / `sleep` / `stop`) |
 | `~/.perla/voiceprints/` | Multi-user local Voiceprint Lock profiles (`<name>.npy`, `<name>_anchor.npy`, `.json`, `chmod 600`) |
 | `~/.perla/mentor.db` | Senior SWE Mentor FSRS-6 spaced repetition, mastery Elo & weak-point SQLite WAL database (`chmod 600`) |
@@ -959,7 +961,7 @@ All runtime settings live in [`config.yaml`](config.yaml) and **hot-reload autom
 | `~/.perla/automations.json` | Personal daily/weekly recurring automations (`chmod 600`, voice/Telegram/Dashboard) |
 | `~/.perla/meetings/` | Consent-first Markdown meeting transcripts, decisions & action items |
 | `~/.perla/logs/` | Async write-only `perla.log` & `events.jsonl` (auto-cleaned after 7 days / 25 MB) |
-| `~/.cache/perla/latency.jsonl` | Per-turn millisecond latency metrics (`perla-doctor`) |
+| `~/.cache/perla/latency.jsonl` | Per-turn millisecond latency metrics (`perla-doctor`), with route, voice, fallback, end-of-speech wait and first sound for spoken replies; never any text |
 
 ### Environment Variable Overrides
 

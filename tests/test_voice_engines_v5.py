@@ -325,7 +325,8 @@ class TestSarvamTTSEngine:
             assert len(srv.requests) == 1
             req0 = srv.requests[0]
             assert req0["api_key"] == secret_key
-            assert req0["payload"]["inputs"] == ["Namaste yaar, sab theek hai na?"]
+            # Sarvam asks for Hindi words in their own script
+            assert req0["payload"]["inputs"] == ["नमस्ते यार, सब ठीक है ना?"]
             assert req0["payload"]["speaker"] == "anushka"
             assert req0["payload"]["model"] == "bulbul:v2"
             assert req0["payload"]["target_language_code"] == "hi-IN"
@@ -353,7 +354,7 @@ class TestSarvamTTSEngine:
             chunks = list(eng_v3.synthesize_stream("Chalo kaam shuru karte hain."))
             assert len(chunks) >= 2  # 4800 samples yielded in 4096-sample chunks
             assert all(c.dtype == np.float32 and csr == 24000 for c, csr in chunks)
-            assert srv.requests[-1]["payload"]["text"] == "Chalo kaam shuru karte hain."
+            assert srv.requests[-1]["payload"]["text"] == "चलो काम शुरू करते हैं."
             assert srv.requests[-1]["payload"]["model"] == "bulbul:v3"
 
             eng.close()

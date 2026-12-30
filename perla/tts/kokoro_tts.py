@@ -7,6 +7,8 @@ from pathlib import Path
 
 import numpy as np
 
+from perla.tts.speech_text import Script, prepare_speech_text
+
 logger = logging.getLogger(__name__)
 
 
@@ -44,8 +46,10 @@ class KokoroTTSEngine:
     def synthesize(self, text: str) -> tuple[np.ndarray, int]:
         if self._kokoro is None:
             self.load()
+        lang = self.lang.lower()
+        script = Script.HINDI if lang.startswith("hi") else Script.ROMAN if lang.startswith("en") else Script.AS_WRITTEN
         samples, sr = self._kokoro.create(
-            text,
+            prepare_speech_text(text, script),
             voice=self.voice,
             speed=self.speed,
             lang=self.lang,

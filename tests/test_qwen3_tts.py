@@ -734,7 +734,7 @@ class TestRomanHinglishDualScript:
             "यह per se ग़लत नहीं है."
         )
         assert roman_hinglish_to_dual_script("Open door karo yaar, bahut garmi hai.") == (
-            "Open door करो यार, बहुत garmi है."
+            "Open door करो यार, बहुत गर्मी है."
         )
 
     def test_ambiguous_main_and_hi_context_handling(self) -> None:
@@ -880,7 +880,7 @@ class TestRomanHinglishDualScript:
         assert roman_hinglish_to_dual_script("code me bug hai") == "code में bug है"
         assert roman_hinglish_to_dual_script("terminal me check karo") == "terminal में check करो"
         assert roman_hinglish_to_dual_script("tell me") == "tell me"
-        assert roman_hinglish_to_dual_script("Yaar tell me kya hua") == "यार tell me क्या hua"
+        assert roman_hinglish_to_dual_script("Yaar tell me kya hua") == "यार tell me क्या हुआ"
         assert roman_hinglish_to_dual_script("Help me please yaar") == "Help me please यार"
         assert roman_hinglish_to_dual_script("Let me know jab ready hai") == (
             "Let me know जब ready है"
@@ -900,7 +900,7 @@ class TestRomanHinglishDualScript:
         # 7. "in" -> "इन" (Hindi plural demonstrative) vs English "in"
         assert roman_hinglish_to_dual_script("in sabko fix kar do") == "इन सबको fix कर दो"
         assert roman_hinglish_to_dual_script("in dono me kya farq hai") == (
-            "इन dono में क्या farq है"
+            "इन दोनों में क्या फ़र्क है"
         )
         assert roman_hinglish_to_dual_script("in Python code likho") == "in Python code लिखो"
         assert roman_hinglish_to_dual_script("in background chal raha hai") == (
@@ -914,7 +914,7 @@ class TestRomanHinglishDualScript:
         assert roman_hinglish_to_dual_script("or kuch batao") == "और कुछ बताओ"
         assert roman_hinglish_to_dual_script("or phir kya hoga") == "और फिर क्या होगा"
         assert roman_hinglish_to_dual_script("or bhi options hain") == "और भी options हैं"
-        assert roman_hinglish_to_dual_script("or achha lagega") == "और अच्छा lagega"
+        assert roman_hinglish_to_dual_script("or achha lagega") == "और अच्छा लगेगा"
         assert roman_hinglish_to_dual_script("yes or no") == "yes or no"
         assert roman_hinglish_to_dual_script("Yaar yes or no batao") == "यार yes or no बताओ"
         assert roman_hinglish_to_dual_script("4-bit or 8-bit chahiye") == "4-bit or 8-bit चाहिए"
@@ -945,12 +945,12 @@ class TestRomanHinglishDualScript:
 
         # 12. "un" -> "उन" (Hindi plural demonstrative) vs English/acronym "UN"
         assert roman_hinglish_to_dual_script("un sabko bhej do") == "उन सबको भेज दो"
-        assert roman_hinglish_to_dual_script("un logon ke liye") == "उन logon के लिए"
-        assert roman_hinglish_to_dual_script("UN report aa gayi") == "UN report aa गई"
+        assert roman_hinglish_to_dual_script("un logon ke liye") == "उन लोगों के लिए"
+        assert roman_hinglish_to_dual_script("UN report aa gayi") == "UN report आ गई"
 
     def test_tier2_homographs_hindi_vs_english_collocations(self) -> None:
         # Hindi contexts -> Devanagari
-        assert roman_hinglish_to_dual_script("sab log aa gaye") == "सब लोग aa गए"
+        assert roman_hinglish_to_dual_script("sab log aa gaye") == "सब लोग आ गए"
         assert roman_hinglish_to_dual_script("ek bar try karo") == "एक बार try करो"
         assert roman_hinglish_to_dual_script("bhool mat jana") == "भूल मत जाना"
         assert roman_hinglish_to_dual_script("kaam ban gaya") == "काम बन गया"
@@ -972,7 +972,7 @@ class TestRomanHinglishDualScript:
         )
         assert roman_hinglish_to_dual_script("sat baje milte hain") == "सात बजे मिलते हैं"
         assert roman_hinglish_to_dual_script("mera sir dard kar raha hai") == (
-            "मेरा सिर dard कर रहा है"
+            "मेरा सिर दर्द कर रहा है"
         )
 
         # English & tech collocations inside Hinglish clauses -> stay Latin English!
@@ -1060,7 +1060,7 @@ class TestRomanHinglishDualScript:
             "यार it is me, daro मत"
         )
         assert roman_hinglish_to_dual_script("Bhai me too aa raha hoon") == (
-            "भाई me too aa रहा हूँ"
+            "भाई me too आ रहा हूँ"
         )
         assert roman_hinglish_to_dual_script("Mujhe DM me kar dena yaar") == (
             "मुझे DM me कर देना यार"

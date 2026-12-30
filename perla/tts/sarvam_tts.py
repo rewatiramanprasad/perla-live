@@ -38,6 +38,7 @@ from typing import Any, Callable, Iterator, Mapping, Optional
 import numpy as np
 
 from perla.brain.providers import load_secrets_env
+from perla.tts.speech_text import Script, prepare_speech_text
 from perla.tts.text_cleaner import split_sentences
 
 logger = logging.getLogger(__name__)
@@ -542,6 +543,10 @@ class SarvamTTSEngine:
             self._last_error = reason
             return duration
 
+    def _prepare_text(self, text: str, lang: str) -> str:
+        hindi = lang.lower().startswith("hi")
+        return prepare_speech_text(text, Script.HINDI if hindi else Script.AS_WRITTEN)
+
     def _build_payload(
         self,
         chunk: str,
@@ -716,12 +721,14 @@ class SarvamTTSEngine:
         if not api_key:
             raise SarvamFallbackError("SARVAM_API_KEY not configured", reason="missing_api_key")
 
-        chunks = split_sarvam_chunks(cleaned, max_chars=self.max_chunk_chars)
+        eff_lang = (target_language_code or self.target_language_code).strip() or self.target_language_code
+        chunks = split_sarvam_chunks(
+            self._prepare_text(cleaned, eff_lang), max_chars=self.max_chunk_chars
+        )
         if not chunks:
             return
 
         eff_speaker = (speaker or self.speaker).strip() or self.speaker
-        eff_lang = (target_language_code or self.target_language_code).strip() or self.target_language_code
         eff_pace = _parse_pace(self.pace, rate)
         eff_pitch = _parse_pitch(self.pitch, pitch)
 

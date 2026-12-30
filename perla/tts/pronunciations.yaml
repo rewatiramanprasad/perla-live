@@ -1,0 +1,14 @@
+# How Perla says names and terms.
+#
+# Put your own words in ~/.perla/pronunciations.yaml. They win over this file, and a change
+# is used from the next sentence, without a restart. Capital letters in the word do not matter.
+#
+#   word: how to say it
+#   word: {roman: for English voices, hindi: for Hindi voices}
+#
+# Write letters with spaces ("A P I") if a voice reads a short form as one word.
+
+API: API
+FastAPI: Fast API
+GitHub: GitHub
+Python: Python

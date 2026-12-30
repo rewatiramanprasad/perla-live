@@ -32,6 +32,7 @@ from perla.stt.whisper_mlx import (
     clear_mlx_cache,
     configure_mlx_cache_limit,
 )
+from perla.tts.speech_text import Script, prepare_speech_text
 from perla.tts.text_cleaner import split_sentences
 from perla.utils.stdio_guard import suppress_library_stdio
 
@@ -241,6 +242,11 @@ class ChatterboxTTSEngine:
         logger.warning("Chatterbox ref_audio not found at %s; synthesizing without ref_audio", expanded)
         return None
 
+    def _prepare_text(self, sentence: str, lang: str) -> str:
+        if self._is_turbo_model() or lang.startswith("en"):
+            return prepare_speech_text(sentence, Script.ROMAN)
+        return prepare_speech_text(sentence, Script.HINDI if lang.startswith("hi") else Script.AS_WRITTEN)
+
     def _generate_sentence_locked(
         self,
         sentence: str,
@@ -325,7 +331,7 @@ class ChatterboxTTSEngine:
                 if self._model is None:
                     return
                 chunks, sr = self._generate_sentence_locked(
-                    sentence,
+                    self._prepare_text(sentence, eff_lang),
                     lang_code=eff_lang,
                     ref_audio=eff_ref,
                     exaggeration=eff_exag,

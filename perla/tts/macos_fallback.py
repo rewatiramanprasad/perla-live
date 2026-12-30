@@ -8,6 +8,8 @@ import threading
 import time
 from typing import Optional
 
+from perla.tts.speech_text import Script, prepare_speech_text
+
 logger = logging.getLogger(__name__)
 
 
@@ -62,7 +64,9 @@ class MacOSFallbackTTS:
             cmd.extend(["-v", voice])
         if rate:
             cmd.extend(["-r", str(int(rate))])
-        cmd.append(cleaned)
+        hindi_voice = voice.lower().startswith("lekha")
+        script = Script.HINDI if hindi_voice else Script.ROMAN if voice else Script.AS_WRITTEN
+        cmd.append(prepare_speech_text(cleaned, script))
 
         try:
             proc = subprocess.Popen(
