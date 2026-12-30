@@ -65,6 +65,7 @@ from perla.audio.barge_in import AdaptiveBargeInDetector, BargeInSettings
 from perla.audio.capture import AudioCapture
 from perla.audio.cues import AudioCues
 from perla.audio.playback import AudioPlayback
+from perla.audio.speaker_lock import SPEAKER
 from perla.audio.vad import SileroVAD
 from perla.audio.voiceprint import VoiceprintRegistry, resolve_voiceprints_dir
 from perla.audio.wake_word import StreamingWakeWordDetector
@@ -6881,6 +6882,13 @@ class PerlaLivePTY:
                 or self._speech_gen != my_speech_gen
             )
 
+        def _lesson_takes_over(rest: list[str]) -> bool:
+            """A screen lesson in another process waits to talk: stop here and show the rest."""
+            if not SPEAKER.wanted() or not self._is_external_guided_tour_active():
+                return False
+            self._hud("action", "Perla", " ".join(rest))
+            return True
+
         def _first_audio() -> None:
             nonlocal first_audio_recorded
             if record_latency and not first_audio_recorded:
@@ -6888,6 +6896,7 @@ class PerlaLivePTY:
                 self._record_turn_latency(tts_t0)
 
         try:
+            SPEAKER.acquire("reply", _turn_aborted)
             for text_left in reply.attempts(cleaned, tts_engine, to_edge=_falls_back_to_edge(tts_engine)):
                 chunks = split_sentences(text_left) or [text_left]
                 tts_sr = int(getattr(tts_engine, "sample_rate", 24000) or 24000)
@@ -6935,6 +6944,8 @@ class PerlaLivePTY:
                                 for idx, chunk in enumerate(chunks):
                                     if _turn_aborted():
                                         interrupted = self._barge_in_event.is_set()
+                                        break
+                                    if idx > 0 and _lesson_takes_over(chunks[idx:]):
                                         break
                                     c_rate, c_pitch = self._resolve_clause_prosody(chunk)
                                     reply.begin(chunk, " ".join(chunks[idx + 1 :]), rate=c_rate)
@@ -7094,6 +7105,8 @@ class PerlaLivePTY:
                             if _turn_aborted():
                                 interrupted = self._barge_in_event.is_set()
                                 break
+                            if idx > 0 and _lesson_takes_over(chunks[idx:]):
+                                break
                             c_rate, c_pitch = self._resolve_clause_prosody(chunk)
                             reply.begin(chunk, " ".join(chunks[idx + 1 :]), rate=c_rate)
                             # Disarm barge-in BEFORE every sentence fetch so silent inter-sentence
@@ -7200,6 +7213,7 @@ class PerlaLivePTY:
             )
             interrupted = interrupted or self._barge_in_event.is_set()
         finally:
+            SPEAKER.release("reply")
             if allow_follow_up:
                 self._finish_speaking_state(interrupted=interrupted)
             else:
@@ -7326,6 +7340,10 @@ class PerlaLivePTY:
                     if self._last_spoken_text
                     else cleaned
                 )
+                drain = getattr(turn_stream, "drain", None)
+                if callable(drain):
+                    drain()
+                SPEAKER.release("reply")
                 self._hud("action", "Perla", cleaned)
                 return True
             if self._barge_in_event.is_set():
@@ -7356,6 +7374,8 @@ class PerlaLivePTY:
                     self._last_spoken_text = f"{self._last_spoken_text} {cleaned}".strip()
 
             self._hud("speaking", "Perla · Speaking", cleaned)
+            # Given back by the speaker thread when the whole reply ends
+            SPEAKER.acquire("reply", _aborted)
 
             with self._tts_lock:
                 tts_engine = self.tts
@@ -7507,6 +7527,7 @@ class PerlaLivePTY:
                     )
                 except Exception:
                     pass
+            SPEAKER.release("reply")
 
         def _finish_aborted_turn_state(turn_gen: int) -> None:
             superseded = (

@@ -34,6 +34,7 @@ from typing import Any, Callable, Optional, Sequence
 
 import numpy as np
 
+from perla.audio.speaker_lock import SPEAKER
 from perla.config import load_config, resolve_default_config_path
 from perla.ui.pointer import (
     DEFAULT_GLIDE_S,
@@ -2876,7 +2877,12 @@ class GuidedTeachingRunner:
             return not (step_cancel.is_set() or self.cancel_event.is_set())
         return not (step_cancel.is_set() or self.cancel_event.is_set())
 
-    def _dispatch_tts_playback(
+    def _dispatch_tts_playback(self, text: str, *, step_cancel: threading.Event, **kwargs: Any) -> bool:
+        """Speak one step, after any other Perla process has finished its sentence."""
+        with SPEAKER.held("lesson", lambda: step_cancel.is_set() or self.cancel_event.is_set()):
+            return self._synthesize_and_play(text, step_cancel=step_cancel, **kwargs)
+
+    def _synthesize_and_play(
         self,
         text: str,
         *,
@@ -3313,6 +3319,7 @@ class GuidedTeachingRunner:
                     pcache.mark_foreground_start()
                 aborted = False
                 try:
+                    SPEAKER.acquire("lesson", lambda: step_cancel.is_set() or self.cancel_event.is_set())
                     for b_idx in range(start_beat_idx, len(beats)):
                         if self.cancel_event.is_set() or step_cancel.is_set():
                             aborted = True
@@ -3397,6 +3404,7 @@ class GuidedTeachingRunner:
                         turn_stream.finish(aborted=aborted or self.cancel_event.is_set() or step_cancel.is_set())
                     except Exception:
                         pass
+                    SPEAKER.release("lesson")
 
                 if self.cancel_event.is_set():
                     return "tour_cancelled"
