@@ -43,7 +43,7 @@ Run Perla with its built-in **Standalone Streaming Brain** (free tiers on Groq, 
 | **Perla Voice-First Orchestrator (Phase 1 & 2)** | Non-blocking `WorkerPool` (max 4 concurrent workers, per-repo write-lock serialization, process-tree cancellation), smart `OrchestratorRouter` (direct fast chat vs background worker delegation via `"background mein karo"` or multi-step coding/research tasks), voice & Telegram commands (`"workers status"`, `"running tasks"`, `"cancel task 1"`, `"sab tasks cancel karo"`, `"task 1 ka result batao"`, `/workers` — personal todos `"my tasks"` untouched), Brain tools (`delegate_task`, `list_worker_tasks`, `cancel_worker_task`), and Dashboard **Live Workers** panel (`/api/workers*`, SSE `workers_active`, CSRF-locked Cancel/Cancel-All). |
 | **Live PTY & Standalone AI Brains** | Wrap live interactive **`agy`** or **`claude`** TUI (with scoped Claude Code session watching), run the built-in **Standalone Streaming Brain** (`auto` failover across Groq, Gemini, NVIDIA NIM, Apple `FoundationModels`, and local Ollama), or use **Zero-LLM Local-Only Mode** — plain `perla-live` auto-enables both Dashboard and Telegram Bridge when credentials exist. |
 | **Perla Flow Dictation** | Global push-to-dictate (**`⌥D`** on macOS / **`Alt+Shift+D`** on Windows) into any focused app with app-aware formatting (Slack, Email, IDE, Terminal), personal dictionary, fail-closed password/secure-field refusal, atomic clipboard preservation, and `"undo dictation"`. |
-| **Perla Anywhere 2.0 (Telegram)** | Private zero-port Telegram phone bridge routing live turns into **both `agy` and `claude` PTYs** (zero laptop TTS leak), **Category-Pinned Sessions** (`/study`, `/cat`, `/sessions` with native `agy --resume <id>`), interactive inline buttons (`Approve`/`Deny` HITL, `/mission`, `/capture`), phone photo vision/OCR, document Q&A, fail-closed laptop-to-phone file delivery, and multi-session watcher/router. |
+| **Perla Anywhere 2.0 (Telegram)** | Private zero-port Telegram phone bridge routing live turns into **both `agy` and `claude` PTYs** (zero laptop TTS leak), **Category-Pinned Sessions** (`/study`, `/cat`, `/sessions` with native `agy --resume <id>`), inline action buttons, `/mission` and `/capture`, labelled backup and late replies, phone photo vision/OCR, document Q&A, fail-closed laptop-to-phone file delivery, and multi-session watcher/router. |
 | **Senior SWE Mentor Engine** | Pure-Python **FSRS-6** spaced repetition (`~/.perla/mentor.db`) over an 8-pillar, 44-concept 5-YoE Skill DAG with sticky Hinglish memory tricks, Voice Study/Drill modes, Telegram `/quiz`, `/radar` & `/roast`, clipboard **Code Review Roast** (`"code roast karo"`), Obsidian vault sync, work-friction bridge, and offline **8-Pillar Visual Weakness Radar** in the Dashboard. |
 | **Terminal & Build Hook Copilot** | Opt-in `zsh` / `bash` / `PowerShell` hooks (`perla-doctor --install-shell-hook`) with source-side & read-side secret scrubbing, automatic build-failure & long-command-done alerts (Telegram `[Explain Error]` / `[Send to agy]`), low-battery, and end-of-day uncommitted-git nudges. |
 | **Multi-User Voiceprint & Auto-Learn** | Local multi-person speaker lock (`~/.perla/voiceprints/<name>.npy`) via 3D-Speaker CAM++ ONNX + DSP MFCC fallback, live AEC-matched 6×5s enrollment, drift-guarded EMA auto-learn (`_anchor.npy`), legacy single-owner auto-migration, and `"main kaun hoon"` / `"who am i"` speaker recognition. |
@@ -448,13 +448,15 @@ perla-live --backend auto --telegram-bridge
 
 Supports text queries, `.ogg` Opus voice notes (decoded via `ffmpeg` -> STT -> optional Edge-TTS Opus voice replies when `bridge.telegram.voice_replies: true`), and **V3-2 Telegram Superpowers**:
 
-- **Live `agy` & `claude` PTY Routing + Interactive Inline Controls (V4-2 / PR #1)**: Remote Telegram turns route directly into your live running **`agy`** or **`claude`** PTY session and send the final reply straight back to Telegram (with zero laptop speaker TTS leak, and `ClaudeTranscriptWatcher` scoped strictly to Perla's own session). Supports inline approval keyboards (`RemoteApprovalBroker`), `/mission` async tasks, `/capture` multi-intent Hinglish/English voice/text PKM triage into `~/.perla/vault/daily/YYYY-MM-DD.md` + Second Brain + todos + memory, and `/quiz` / `/radar` / `/roast` Mentor workflows.
+- **Live `agy` & `claude` PTY Routing + Interactive Inline Controls (V4-2 / PR #1)**: Remote Telegram turns route directly into your live running **`agy`** or **`claude`** PTY session and send the final reply straight back to Telegram (with zero laptop speaker TTS leak, and `ClaudeTranscriptWatcher` scoped strictly to Perla's own session). Supports inline action buttons (switch, watch, diff, undo, cancel), `/mission` async tasks, `/capture` multi-intent Hinglish/English voice/text PKM triage into `~/.perla/vault/daily/YYYY-MM-DD.md` + Second Brain + todos + memory, and `/quiz` / `/radar` / `/roast` Mentor workflows.
 - **Phone Photo Vision/OCR & Document Q&A**: Send any phone photo (≤10 MB, analyzed via `VisionClient` with optional `"yaad rakhna"` / `"todo add"` caption actions) or document (≤15 MB: PDF, PPTX, XLSX, CSV/TSV, Markdown, JSON, code, or `.png`/`.jpg`/`.webp` images — extracted locally via `read_local_document()` and answered only by the isolated backup model, never by `agy`/`claude`; temp files are always deleted immediately).
 - **Fail-Closed Laptop-to-Phone File Delivery (`sendDocument`)**: Ask naturally in English or Hinglish (`"send file resume.pdf"`, `"mera resume pdf bhej do"`, `"document bhej do invoice"`) to fetch matching files from `bridge.telegram.send_file_allowed_dirs` (`~/Documents`, `~/Desktop`, `~/Downloads`) and configured `rag.folders`. Enforces strict symlink containment, a 45 MB cap, and hard-blocks `~/.perla`, `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `.env`, `secrets.env`, `.pem`/`.key`/`.p12`, `.db`/`.sqlite`, and `.npy`.
 - **Personal Natural-Language Recurring Automations (`~/.perla/automations.json`)**: Create, list, pause, resume, or delete daily/weekly schedules from Telegram or desktop voice (e.g., `"har roz subah 9 baje weather aur todos telegram par bhej dena"`, `"every friday at 6 pm send my pending todos on telegram"`, `"har monday subah 10 baje weekly review yaad dilana"`, `"mere automations batao"`). Managed live in the Dashboard **Personal Automations** card and protected by `Remote SafetyGate`.
 - **Multi-Session Watcher & Prompt Router (`agy` & `claude`)**: List recent `agy` and `claude` sessions (`"sessions batao"` / `"list sessions"`), watch any session for live redacted reply pushes to Telegram + HUD (`"watch session 2"` / `"session 2 ko watch karo"`), summarize its latest status (`"session status"` / `"summarize session 2"`), unwatch (`"unwatch session"`), or route follow-up prompts directly (`"session 2 ko bolo run pytest"`, `"watched session ko bolo status check karo"`, `"ask session 1 ..."` — strictly enforced by `Remote SafetyGate` on Telegram and visible in the Dashboard **Sessions Watcher** card).
 - **Category-Pinned Telegram Sessions (`/study`, `/cat`, `/sessions`)**: Keep your main daily conversation context lean by pinning dedicated long-running sessions per category (for example, `/study pin <session_id or title>` for interview prep, or `/cat pin work <ref>` for work projects). Send follow-up prompts directly to a pinned session with `/study <prompt>` or `/cat <category> <prompt>`, check mappings via `/cat list`, and list sessions alongside native copy-pasteable resume commands (`agy --resume <id>` / `claude --resume <id>`) via `/sessions` and `/sessions pinned`.
 - **Honest Replies**: You get the final text of a turn, not its first progress line. If `claude`/`agy` does not answer within `bridge.telegram.agy_timeout_seconds` (90 s) or fails, the reply starts with `⚠️ Backup ka jawab (Claude ka nahi)` and the reason. If the real answer comes later, it is sent once as `📩 Late jawab (Claude ka), is sawaal ka: “...”`.
+- **No Phone Approvals Yet**: The `Approve`/`Deny` card (`request_remote_approval`) is built and tested, but nothing in the app sends it yet. When `agy` or `claude` asks for permission, answer on the laptop.
+- **SafetyGate Checks Words, Not Actions**: It matches known risky phrases, so treat it as a safety net, not a guarantee. Keep the CLI's own permission prompts on.
 - **Old Messages Wait**: A message older than `bridge.telegram.max_message_age_minutes` (10), for example one sent while the Mac slept, does not run by itself. Perla names it once; send `purana chalao <number>` to run it. Read-only commands such as `/help`, `jobs`, `/sessions` and `/travel` still answer.
 
 ### 8. Voice Self-Diagnostics
@@ -522,8 +524,8 @@ Say `"diagnostics chalao"`, `"audio check karo"`, or `"run diagnostics"` anytime
 
 - **FSRS-6 Spaced Repetition & 5-YoE Skill DAG (`~/.perla/mentor.db`)**: Pure-Python FSRS-6 scheduler (21 weights, SQLite WAL + FTS5) across 8 engineering pillars and 44 Senior SWE concepts with sticky Hinglish memory tricks, Hybrid Elo mastery scoring, and upstream prerequisite root-gap detection.
 - **Voice Study/Drill, Telegram Quizzes & Obsidian Vault Sync**: Practice hands-free in `study` or `drill` voice modes, run 60-second Telegram inline-button micro-quizzes (`/quiz`, `/radar`), auto-sync review notes to `~/.perla/vault/mentor/`, and turn repeated terminal build friction (`>=3` hits in 7 days) into targeted revision cards.
+- **Study Stays Out of the Main Chat**: With a pinned study chat (`/study pin <ref>`), spoken study and drill turns go there on both `agy` and `claude`. Drill answers are saved in `mentor.db`, also after you resume an older chat; if an answer cannot be graded, Perla asks you to rate it yourself.
 - **5-YoE Code Review Roast & Offline Weakness Radar**: Copy code and say `"code roast karo"` (or send `/roast <code>` on Telegram) for a senior-level bug/scale/security roast with fail-closed secret/privacy guards, and track all 8 pillars visually in the Dashboard's **100% offline SVG Weakness Radar**.
-
 - **Spoken English Practice**: Say `"English practice"` for one interview question, a minute to think, and three attempts at it, then one new question of the same type. Each answer gets one content tip and at most two language points; Perla first says what it heard, lets you correct it, and only saves mistakes you confirmed. Answers stay on this machine as WAV files (`english_practice:` in `config.yaml`). Check which recogniser keeps your mistakes with `python -m perla.english.stt_check --record`.
 
 ### 17. Focus Guardian (Opt-In)
@@ -534,6 +536,9 @@ Say `"diagnostics chalao"`, `"audio check karo"`, or `"run diagnostics"` anytime
 ### 18. Voice Upgrade (Waves 1–3) & Multi-Engine Neural TTS
 
 - **Dynamic Hinglish Prosody & Pronunciation**: Context-aware prosody (`question` / `empathy` / `upbeat`) plus 40 curated Roman-Hindi pronunciation fixes so Hinglish replies sound natural instead of flat or robotic.
+- **One Reply, One Voice**: If a voice breaks off, Perla retries once and then keeps one fallback voice until the reply ends, without repeating what you already heard. A few words can be skipped.
+- **One Speaker at a Time**: The main app and a screen lesson take turns instead of talking over each other (a wait of at most 8 seconds).
+- **Your Own Pronunciations**: Add names and terms to `~/.perla/pronunciations.yaml`, for example `GitHub: Git Hub`. The default Edge voice (Neerja) reads Hindi from Roman letters; Hindi voices get Hindi words in Devanagari.
 - **Gapless Audio DSP**: Real-time trailing-silence trimming, 9 ms cosine edge fades and chunk crossfading, and punctuation-aware inter-clause pauses eliminate audible clicks and choppy gaps between streaming TTS chunks.
 - **12 Intent-Bucketed Normalized Backchannels**: Zero-latency loudness-normalized Hinglish backchannels grouped across 12 conversational intents — now also active during live **`agy`** and **`claude`** PTY turns while your agent thinks.
 - **Offline & Cloud Neural Voice Engines**:
@@ -818,6 +823,7 @@ perla-live/
 │   ├── audio/
 │   │   ├── capture.py                # Native-rate capture + resampling + prefer_builtin_mic + stall detection + restart
 │   │   ├── barge_in.py               # Adaptive speaker & headphone voice barge-in detector
+│   │   ├── speaker_lock.py           # Only one Perla process speaks at a time
 │   │   ├── playback.py               # Interruptible playback (afplay / sounddevice zero-disk stream)
 │   │   ├── sherpa_kws.py             # Zero-training `sherpa-onnx` custom KWS (`~/.perla/keywords.txt` wake/sleep/stop)
 │   │   ├── vad.py                    # Local Silero ONNX VAD speech gate
@@ -838,6 +844,9 @@ perla-live/
 │   │   ├── kokoro_tts.py             # Offline Kokoro ONNX TTS (incl. Multi-Lang Hindi `hf_alpha`/`hf_beta`)
 │   │   ├── sarvam_tts.py             # Optional Sarvam AI Bulbul TTS (`SARVAM_API_KEY`, silent failover to Edge-TTS)
 │   │   ├── sherpa_tts.py             # Offline sherpa-onnx TTS wrapper & Kokoro Multi-Lang Hindi integration
+│   │   ├── speech_text.py / pronunciation.py  # Text in the script each voice can read & your own word dictionary
+│   │   ├── reply_voice.py / loop_guard.py  # One voice per reply & a guard against endless repeats
+│   │   ├── voice_check.py            # Makes and times fixed Hinglish test sentences
 │   │   ├── macos_fallback.py         # Built-in macOS `say` fallback
 │   │   └── text_cleaner.py           # Markdown/code stripper, 40 Roman-Hindi pronunciation fixes & sentence splitter
 │   ├── orchestrator/
@@ -903,10 +912,12 @@ perla-live/
 │   ├── meetings/
 │   │   └── copilot.py                # Consent-first Meeting Copilot, Markdown transcripts & todo sync
 │   ├── bridge/
-│   │   ├── hitl_bridge.py            # Single-use nonce HITL RemoteApprovalBroker & inline callbacks
+│   │   ├── hitl_bridge.py            # Single-use nonce buttons & RemoteApprovalBroker (approval cards not in use yet)
+│   │   ├── honest_replies.py / held_messages.py  # Labels backup and late answers, holds old messages
 │   │   └── telegram.py               # Zero-port Telegram text/voice/photo/doc Vision, live agy/claude routing & Remote SafetyGate
 │   ├── gateway/
 │   │   ├── claude_watcher.py         # Scoped native Claude Code JSONL watcher (~/.claude/projects/**/*.jsonl)
+│   │   ├── agy_session.py / remote_turns.py  # Finds the open agy chat & matches late answers to their question
 │   │   ├── session_watcher.py        # Multi-session agy/claude watcher & follow-up prompt router
 │   │   └── multi_cli.py              # Minimal AppleScript execution helper
 │   ├── wake/
@@ -928,7 +939,7 @@ perla-live/
 │       ├── stdio_guard.py            # Thread-safe MLX/library stdout/stderr suppressor keeping PTY/TUIs clean
 │       └── subprocess_utils.py       # Cross-platform subprocess pipe cleanup, zombie reaping & Windows no-window helpers
 ├── assets/                           # Synthesized cue WAV sounds (ding, send, error)
-└── tests/                            # 1,680+ unit/UI/contract/Windows-parity/Swift-UI + 3 live E2E pytest suites
+└── tests/                            # 2,640+ unit/UI/contract/Windows-parity/Swift-UI + 3 live E2E pytest suites
 ```
 
 ---
@@ -992,10 +1003,10 @@ All runtime settings live in [`config.yaml`](config.yaml) and **hot-reload autom
 
 ## Testing & Verification
 
-Perla includes a comprehensive **1,680+ unit/UI + 3 live E2E** regression suite (covering V2–V4 waves, Voice Upgrade Waves 1–3, Perla Voice v4 Cute Swara Edition 8-bit/4-bit Qwen3-TTS, 28 Hinglish homograph disambiguators & anti-loop caps, `stdio_guard.py`, Hold-to-Talk & Independent Speaker Mute, Universal Visual Tutor V2 & V3, Live Annotations, PortAudio Beat Sync, Self-Healing Scroll/Tab Anchors, 5-Layer Zero-Token Screen Watcher, Category-Pinned Telegram Sessions `/study`/`/cat`/`/sessions`, Perla Voice-First Orchestrator Phases 1 & 2, Senior SWE Mentor Phases 1–3, multi-user voiceprint, Focus Guardian, mute/unmute recovery, cross-platform Windows parity, CI/CD contracts & compiled Swift UI smoke tests), **`19/19` `perla-doctor`** readiness checks, and `ruff` linting:
+Perla includes a comprehensive **2,640+ unit/UI + 3 live E2E** regression suite (covering V2–V4 waves, Voice Upgrade Waves 1–3, Perla Voice v4 Cute Swara Edition 8-bit/4-bit Qwen3-TTS, 28 Hinglish homograph disambiguators & anti-loop caps, `stdio_guard.py`, Hold-to-Talk & Independent Speaker Mute, Universal Visual Tutor V2 & V3, Live Annotations, PortAudio Beat Sync, Self-Healing Scroll/Tab Anchors, 5-Layer Zero-Token Screen Watcher, Category-Pinned Telegram Sessions `/study`/`/cat`/`/sessions`, Perla Voice-First Orchestrator Phases 1 & 2, Senior SWE Mentor Phases 1–3, multi-user voiceprint, Focus Guardian, mute/unmute recovery, cross-platform Windows parity, CI/CD contracts & compiled Swift UI smoke tests), **`19/19` `perla-doctor`** readiness checks, and `ruff` linting:
 
 ```bash
-# Fast full regression guard (1,680+ unit/UI tests + config contracts + compiled Swift HUD smoke + ruff lint)
+# Fast full regression guard (2,640+ unit/UI tests + config contracts + compiled Swift HUD smoke + ruff lint)
 ./scripts/verify.sh
 
 # UI contracts & compiled Swift HUD binary smoke tests only
