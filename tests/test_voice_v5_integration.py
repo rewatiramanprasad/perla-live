@@ -763,7 +763,7 @@ class TestDashboardSarvamSecret:
 
 
 class TestVoiceV5QARegressions:
-    def test_streaming_turn_continues_clause2_after_clause1_offline_fallback(
+    def test_streaming_turn_keeps_the_offline_voice_after_clause1_fell_back(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
@@ -773,7 +773,7 @@ class TestVoiceV5QARegressions:
 
         app = _make_app(tmp_path)
         offline_spoken: list[str] = []
-        primary_spoken: list[str] = []
+        primary_heard: list[int] = []
         turn_done = threading.Event()
 
         class _AbortedOnOfflineTurnStream:
@@ -786,8 +786,7 @@ class TestVoiceV5QARegressions:
             def feed_clause(self, chunk_iter, **_kw) -> bool:
                 if self._aborted:
                     return False
-                for _ in chunk_iter:
-                    pass
+                primary_heard.extend(np.asarray(samples).size for samples, _sr in chunk_iter)
                 return True
 
             def finish(self, **_kw) -> bool:
@@ -815,7 +814,6 @@ class TestVoiceV5QARegressions:
             def synthesize_stream(self, text: str, **_kw):
                 if "Clause one" in text:
                     raise RuntimeError("transient cloud error on clause 1")
-                primary_spoken.append(text)
                 yield np.full(320, 0.2, dtype=np.float32), 24000
 
         class _OfflineFallback:
@@ -849,8 +847,9 @@ class TestVoiceV5QARegressions:
             app._speak_queue.put(("__turn_end__", ""))
             app._stream_turn_active.clear()
             assert turn_done.wait(timeout=3.0), "Streaming turn did not finish cleanly"
-            assert offline_spoken == ["Clause one falls back offline."]
-            assert primary_spoken == ["Clause two must still speak cleanly."]
+            assert offline_spoken == ["Clause one falls back offline.", "Clause two must still speak cleanly."]
+            # Look-ahead may have asked the first voice for clause two already, but it must not be heard
+            assert primary_heard == [], "the voice must not change back in the middle of a reply"
         finally:
             app._stop_event.set()
             worker.join(timeout=2.0)

@@ -30,12 +30,14 @@ from xml.sax.saxutils import escape as xml_escape
 
 import numpy as np
 
+from perla.stt.whisper_mlx import devanagari_to_roman
 from perla.tts.text_cleaner import apply_tts_pronunciation_lexicon
 
 logger = logging.getLogger(__name__)
 
 _DEVANAGARI_RE = re.compile(r"[\u0900-\u097f]")
 _DEVANAGARI_FALLBACK_VOICE = "hi-IN-SwaraNeural"
+_WORD_RE = re.compile(r"[A-Za-z\u0900-\u0963\u0970-\u097f]+")
 _DEFAULT_SAMPLE_RATE = 24000
 _WS_MAX_IDLE_SECONDS = 40.0
 _MINIAUDIO_REPLAY_CAP_BYTES = 262144
@@ -633,14 +635,22 @@ class EdgeTTSEngine:
             self.pitch,
         )
 
-    def resolve_voice_and_text(self, text: str) -> tuple[str, str]:
-        """Route Devanagari chunks to hi-IN-SwaraNeural and apply Hinglish + Dev lexicon for en-IN."""
-        voice = self.voice
+    def choose_voice(self, text: str) -> str:
+        """The voice for a whole reply: the Hindi one only when at least half the words are in Devanagari."""
+        words = _WORD_RE.findall(text or "")
+        hindi = sum(1 for word in words if _DEVANAGARI_RE.search(word))
+        if self.voice.startswith("en-IN-") and hindi and hindi * 2 >= len(words):
+            return _DEVANAGARI_FALLBACK_VOICE
+        return self.voice
+
+    def resolve_voice_and_text(self, text: str, voice: Optional[str] = None) -> tuple[str, str]:
+        """Pick the voice (unless the reply already has one) and write the text in the script it reads."""
+        voice = voice or self.choose_voice(text)
         spoken_text = text
         if voice.startswith("en-IN-"):
-            if _DEVANAGARI_RE.search(spoken_text):
-                voice = _DEVANAGARI_FALLBACK_VOICE
-            else:
+            # Indian-English voices cannot read Devanagari, so a stray Hindi word goes in Roman letters
+            spoken_text = devanagari_to_roman(spoken_text)
+            if spoken_text:
                 spoken_text = apply_tts_pronunciation_lexicon(
                     spoken_text,
                     include_hinglish=True,
@@ -822,6 +832,7 @@ class EdgeTTSEngine:
         abort_flag: threading.Event,
         cancel_event: Optional[threading.Event],
         producer_done: Optional[threading.Event] = None,
+        report_cut: bool = False,
     ) -> Iterator[tuple[np.ndarray, int]]:
         """Decode MP3 bytes via a low-delay `ffmpeg` pipe with deadlock-safe cancellation."""
         self._ffmpeg_decode_count += 1
@@ -990,7 +1001,7 @@ class EdgeTTSEngine:
             try:
                 producer_fut.result(timeout=5.0)
             except Exception as exc:
-                if not yielded_any and not _is_cancelled():
+                if (report_cut or not yielded_any) and not _is_cancelled():
                     raise RuntimeError(f"Edge TTS stream failed: {exc}") from exc
 
             writer_thread.join(timeout=2.0)
@@ -1003,7 +1014,7 @@ class EdgeTTSEngine:
                     pass
             ret = proc.wait(timeout=5.0)
 
-            if producer_error and not yielded_any and not _is_cancelled():
+            if producer_error and (report_cut or not yielded_any) and not _is_cancelled():
                 raise RuntimeError(f"Edge TTS stream error: {producer_error[0]}") from producer_error[0]
             if ret != 0 and not yielded_any and not _is_cancelled():
                 err_txt = stderr_bytes.decode("utf-8", errors="replace").strip()
@@ -1035,12 +1046,15 @@ class EdgeTTSEngine:
         cancel_event: Optional[threading.Event] = None,
         rate: Optional[str] = None,
         pitch: Optional[str] = None,
+        voice: Optional[str] = None,
+        report_cut: bool = False,
     ) -> Iterator[tuple[np.ndarray, int]]:
         """
         Stream decoded float32 PCM chunks at 24kHz mono directly in-process via `miniaudio`
         (falling back automatically to a low-delay `ffmpeg` pipe when needed).
 
         Supports per-call `rate` / `pitch` overrides (e.g. Study/Brief voice modes).
+        `report_cut` raises when the connection broke after some audio; without it the clip just ends early.
         """
         import edge_tts
 
@@ -1056,7 +1070,7 @@ class EdgeTTSEngine:
         if ma is None and not ffmpeg_bin:
             raise RuntimeError("miniaudio or ffmpeg is required for edge-tts playback")
 
-        target_voice, spoken_text = self.resolve_voice_and_text(clean_text)
+        target_voice, spoken_text = self.resolve_voice_and_text(clean_text, voice)
         eff_rate = rate if rate is not None else self.rate
         eff_pitch = pitch if pitch is not None else self.pitch
         sample_rate = _DEFAULT_SAMPLE_RATE
@@ -1275,6 +1289,7 @@ class EdgeTTSEngine:
                         abort_flag=abort_flag,
                         cancel_event=cancel_event,
                         producer_done=producer_done,
+                        report_cut=report_cut,
                     )
                     return
 
@@ -1282,9 +1297,9 @@ class EdgeTTSEngine:
                     try:
                         fut.result(timeout=5.0)
                     except Exception as exc:
-                        if not yielded_any:
+                        if report_cut or not yielded_any:
                             raise RuntimeError(f"Edge TTS stream failed: {exc}") from exc
-                    if producer_error and not yielded_any:
+                    if producer_error and (report_cut or not yielded_any):
                         raise RuntimeError(f"Edge TTS stream error: {producer_error[0]}") from producer_error[0]
                 return
 
@@ -1302,6 +1317,7 @@ class EdgeTTSEngine:
                 abort_flag=abort_flag,
                 cancel_event=cancel_event,
                 producer_done=producer_done,
+                report_cut=report_cut,
             )
         finally:
             abort_flag.set()

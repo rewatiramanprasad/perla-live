@@ -1046,6 +1046,17 @@ class _TurnAudioStream:
                 break
         return not self.is_aborted()
 
+    def drain(self) -> bool:
+        """Play everything fed so far to its end, so another voice can speak next.
+
+        A later `feed_clause()` opens the device again.
+        """
+        if self._finished or self._stream is None:
+            return not self.is_aborted()
+        played = self._flush_pending_crossfade_tail(fade_out_ms=self._edge_fade_ms) and self._drain_current()
+        self._close_current(aborted=not played)
+        return played
+
     def _close_current(self, *, aborted: bool) -> None:
         target_stream = self._stream
         state = self._cb_state
