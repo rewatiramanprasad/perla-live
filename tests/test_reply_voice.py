@@ -10,6 +10,7 @@ import types
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Optional
+from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
@@ -18,6 +19,7 @@ from perla.audio.playback import AudioPlayback, _TurnAudioStream
 from perla.live_pty import PerlaLivePTY, _PrefetchedClauseStream
 from perla.tts.edge_tts_engine import EdgeTTSEngine
 from perla.tts.reply_voice import ReplyVoice, unheard_text
+from perla.ui.guided_tour import GuidedBeat, GuidedStep, GuidedTeachingRunner
 from tests.test_hinglish_speaking_glowup import _generate_real_mp3_bytes
 from tests.test_voice_gapless_dsp import _install_capturing_callback_sd
 from tests.test_voice_v5_integration import _make_app
@@ -369,3 +371,27 @@ class TestUnheardText:
         assert reply.using == "offline"
         reply.fall_back(to_edge=True)
         assert reply.using == "offline"
+
+
+class TestLessonVoiceFails:
+    def test_one_broken_part_does_not_end_the_lesson(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _install_capturing_callback_sd(monkeypatch)
+        ears = _Ears()
+        voice = _Engine("main", ears)
+        voice.cuts = {ONE: [0]}
+        beats = [GuidedBeat(speech=ONE), GuidedBeat(speech=TWO)]
+        runner = GuidedTeachingRunner(pointer=MagicMock(), tts_engine=voice, playback=AudioPlayback())
+        shown: list[int] = []
+        monkeypatch.setattr(runner, "_apply_beat_visuals", lambda _step, *, beat_idx, **_kw: shown.append(beat_idx))
+        feed_clause = _TurnAudioStream.feed_clause
+        monkeypatch.setattr(
+            _TurnAudioStream, "feed_clause", lambda self, it, **kw: feed_clause(self, ears.listen(it), **kw)
+        )
+        step = GuidedStep(x=10, y=10, beats=beats)
+        result = runner._speak_step_beats(
+            step, idx=0, total_steps=1, live_x=0, live_y=0, live_box=None, depth=0, paused=False,
+            quiz_state=None, base_annotations=[], normalized=[step], start_beat_idx=0,
+        )  # fmt: skip
+        assert result == "completed"
+        assert [word for _voice, word in ears.words] == TWO.split()
+        assert 0 in shown, "the broken part must at least be shown"

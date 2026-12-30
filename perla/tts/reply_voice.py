@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import re
+import time
 from typing import Any, Callable, Iterable, Iterator, Optional
 
 import numpy as np
@@ -68,6 +69,7 @@ class ReplyVoice:
         self.engine = ""  # the normal voice, by name
         self.fallback = ""  # the voice that took over and was heard, by name
         self.error: Optional[Exception] = None
+        self.first_sound_ts = 0.0  # when the first audio reached the sound device
         self._last_heard_voice = MAIN
         self._retry_left = True
         self._edge_voices: dict[int, Optional[str]] = {}
@@ -119,8 +121,13 @@ class ReplyVoice:
                 except Exception:
                     pass
 
+    def sound_started(self) -> None:
+        if not self.first_sound_ts:
+            self.first_sound_ts = time.monotonic()
+
     def spoke(self, name: str) -> None:
         """Note that this voice was really heard."""
+        self.sound_started()
         self._last_heard_voice = self.using
         if self.using != MAIN:
             self.fallback = name

@@ -3378,16 +3378,23 @@ class GuidedTeachingRunner:
                         prev_pause_ms = (
                             beats[b_idx - 1].pause_after_ms if b_idx > start_beat_idx else 0
                         )
+                        show_beat = _make_reach_cb()
                         feed_kw = _filter_supported_kwargs(
                             turn_stream.feed_clause,
                             {
                                 "cancel_event": step_cancel,
                                 "pause_ms": prev_pause_ms,
-                                "on_playback_reach": _make_reach_cb(),
+                                "on_playback_reach": show_beat,
                                 "marker_pre_shift_ms": pre_shift_ms,
                             },
                         )
-                        ok = turn_stream.feed_clause(chunk_iter, **feed_kw)
+                        try:
+                            ok = turn_stream.feed_clause(chunk_iter, **feed_kw)
+                        except Exception as exc:
+                            # Its text is on the screen, so a broken voice must not end the lesson
+                            logger.warning("Lesson voice failed on one part: %s", exc)
+                            show_beat()
+                            ok = True
                         if not ok or self.cancel_event.is_set() or step_cancel.is_set():
                             aborted = True
                             break

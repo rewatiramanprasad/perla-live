@@ -40,7 +40,18 @@ class LatencyProfiler:
         tts_first_ms: Optional[float] = None,
         total_ms: Optional[float] = None,
         action: Optional[str] = None,
+        route: Optional[str] = None,
+        engine: Optional[str] = None,
+        fallback: Optional[str] = None,
+        endpoint_wait_ms: Optional[float] = None,
+        first_sound_ms: Optional[float] = None,
     ) -> dict[str, Any]:
+        """Add one row. The spoken-reply fields:
+
+        `route` answered the question, `engine` is the normal voice and `fallback` the voice that took
+        over ("none" if it did not), `endpoint_wait_ms` is the silence Perla waited for before it took
+        the question as finished, `first_sound_ms` runs from the question being sent to the first sound.
+        """
         entry: dict[str, Any] = {
             "ts": round(time.time(), 3),
             "mode": mode,
@@ -56,6 +67,13 @@ class LatencyProfiler:
             entry["total_ms"] = round(total_ms, 1)
         if action:
             entry["action"] = action
+        for name, value in (("route", route), ("engine", engine), ("fallback", fallback)):
+            if value:
+                entry[name] = value
+        if endpoint_wait_ms is not None:
+            entry["endpoint_wait_ms"] = round(endpoint_wait_ms, 1)
+        if first_sound_ms is not None:
+            entry["first_sound_ms"] = round(first_sound_ms, 1)
 
         with self._lock:
             try:
@@ -98,7 +116,7 @@ class LatencyProfiler:
     def summarize(self, limit: int = 20) -> dict[str, Any]:
         entries = self.read_recent(limit=limit)
         summary: dict[str, Any] = {"count": len(entries)}
-        for metric in ("stt_ms", "llm_ms", "tts_first_ms", "total_ms"):
+        for metric in ("stt_ms", "llm_ms", "tts_first_ms", "total_ms", "endpoint_wait_ms", "first_sound_ms"):
             vals = [float(e[metric]) for e in entries if metric in e]
             if vals:
                 summary[metric] = {

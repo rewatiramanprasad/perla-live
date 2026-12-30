@@ -1932,6 +1932,8 @@ class PerlaLivePTY:
         self._consecutive_empty_follow_ups: int = 0
         self._turn_stt_ms: Optional[float] = None
         self._turn_sent_ts: float = 0.0
+        self._endpoint_wait_ms: Optional[float] = None  # silence that ended the latest question
+        self._latency_row: Optional[dict[str, Any]] = None  # written once the reply has ended
         self._inflight_lock = threading.Lock()
         self._inflight_query: str = ""
         self._inflight_ts: float = 0.0
@@ -2631,6 +2633,10 @@ class PerlaLivePTY:
                 or (expected_gen is not None and self._speech_gen != expected_gen)
             )
 
+        def _sound_started() -> None:
+            self._arm_barge_in()
+            reply.sound_started()
+
         if _aborted():
             return False
         edge = self._get_edge_fallback_tts()
@@ -2690,7 +2696,7 @@ class PerlaLivePTY:
                                 _iter_edge_chunks(),
                                 on_level=on_level,
                                 cancel_event=self._barge_in_event,
-                                on_audio_start=self._arm_barge_in,
+                                on_audio_start=_sound_started,
                                 clause_text=chunk,
                             )
                         else:
@@ -2699,7 +2705,7 @@ class PerlaLivePTY:
                                 sample_rate=edge_sr,
                                 on_level=on_level,
                                 cancel_event=self._barge_in_event,
-                                on_audio_start=self._arm_barge_in,
+                                on_audio_start=_sound_started,
                             )
                         if reply.error is not None and not _aborted():
                             raise reply.error
@@ -2782,6 +2788,7 @@ class PerlaLivePTY:
 
         def _audio_started() -> None:
             self._arm_barge_in()
+            reply.sound_started()
             if on_first_audio is not None:
                 on_first_audio()
 
@@ -2838,6 +2845,7 @@ class PerlaLivePTY:
         if sys.platform != "darwin" or not tts_cfg.fallback_to_macos_say:
             return False
         self._arm_barge_in()
+        reply.sound_started()
         if on_first_audio is not None:
             on_first_audio()
         ok = MacOSFallbackTTS.speak(
@@ -3593,21 +3601,25 @@ class PerlaLivePTY:
             return
         stt_ms = self._turn_stt_ms
         total_ms = (stt_ms or 0.0) + llm_ms + tts_first_ms
-        self.profiler.record(
-            mode="llm",
-            backend=self.backend,
-            stt_ms=stt_ms,
-            llm_ms=llm_ms,
-            tts_first_ms=tts_first_ms,
-            total_ms=total_ms,
-        )
+        turn_route = str(getattr(self, "_last_turn_route", "") or self.backend or "pty")
+        self._latency_row = {
+            "mode": "llm",
+            "backend": self.backend,
+            "stt_ms": stt_ms,
+            "llm_ms": llm_ms,
+            "tts_first_ms": tts_first_ms,
+            "total_ms": total_ms,
+            "route": turn_route,
+            # A typed question has no end-of-speech wait
+            "endpoint_wait_ms": self._endpoint_wait_ms if stt_ms is not None else None,
+            "sent_ts": sent_ts,
+        }
         lat_parts = []
         if stt_ms is not None:
             lat_parts.append(f"STT {int(stt_ms)}ms")
         lat_parts.append(f"LLM {llm_ms / 1000.0:.1f}s")
         lat_parts.append(f"TTS {int(tts_first_ms)}ms")
         self.hud.update(latency=" · ".join(lat_parts))
-        turn_route = str(getattr(self, "_last_turn_route", "") or self.backend or "pty")
         if turn_route != "fast_voice":
             self._log_turn_summary(
                 route=turn_route,
@@ -3618,6 +3630,16 @@ class PerlaLivePTY:
                 preview=self._last_spoken_text,
             )
         self._reset_turn_timing()
+
+    def _write_latency_row(self, reply: ReplyVoice) -> None:
+        """Log the finished reply once: timings, route and voices, never any text."""
+        row, self._latency_row = self._latency_row, None
+        if row is None:
+            return
+        sent_ts = row.pop("sent_ts")
+        if reply.first_sound_ts:
+            row["first_sound_ms"] = max(0.0, (reply.first_sound_ts - sent_ts) * 1000.0)
+        self.profiler.record(**row, engine=reply.engine or "none", fallback=reply.fallback or "none")
 
     def trigger_barge_in(self, pre_roll: Optional[list[np.ndarray]] = None) -> None:
         """Immediately interrupt active TTS playback and in-flight standalone stream."""
@@ -5374,7 +5396,9 @@ class PerlaLivePTY:
                     total_ms=total_ms,
                     preview=final_text or query,
                 )
-                self._reset_turn_timing()
+                # A short answer is complete before its first sound: the speaker still needs the times
+                if not first_clause_seen:
+                    self._reset_turn_timing()
             finally:
                 if _is_current():
                     self._stream_turn_active.clear()
@@ -6882,6 +6906,10 @@ class PerlaLivePTY:
                 or self._speech_gen != my_speech_gen
             )
 
+        def _sound_started() -> None:
+            self._arm_barge_in()
+            reply.sound_started()
+
         def _lesson_takes_over(rest: list[str]) -> bool:
             """A screen lesson in another process waits to talk: stop here and show the rest."""
             if not SPEAKER.wanted() or not self._is_external_guided_tour_active():
@@ -7051,7 +7079,7 @@ class PerlaLivePTY:
                                             _wrapped_prefetched(),
                                             on_level=_on_level,
                                             cancel_event=self._barge_in_event,
-                                            on_audio_start=self._arm_barge_in,
+                                            on_audio_start=_sound_started,
                                             clause_text=chunk,
                                         )
                                     else:
@@ -7060,7 +7088,7 @@ class PerlaLivePTY:
                                             sample_rate=tts_sr,
                                             on_level=_on_level,
                                             cancel_event=self._barge_in_event,
-                                            on_audio_start=self._arm_barge_in,
+                                            on_audio_start=_sound_started,
                                         )
                                     if current_pre is not None:
                                         current_pre.cancel()
@@ -7144,7 +7172,7 @@ class PerlaLivePTY:
                                 sample_rate=tts_sr,
                                 on_level=_on_level,
                                 cancel_event=self._barge_in_event,
-                                on_audio_start=self._arm_barge_in,
+                                on_audio_start=_sound_started,
                             )
                             if reply.error is not None and not _turn_aborted():
                                 raise reply.error
@@ -7214,6 +7242,8 @@ class PerlaLivePTY:
             interrupted = interrupted or self._barge_in_event.is_set()
         finally:
             SPEAKER.release("reply")
+            if record_latency:
+                self._write_latency_row(reply)
             if allow_follow_up:
                 self._finish_speaking_state(interrupted=interrupted)
             else:
@@ -7322,6 +7352,11 @@ class PerlaLivePTY:
             )
 
         reply = reply if reply is not None else ReplyVoice()
+
+        def _sound_started() -> None:
+            self._arm_barge_in()
+            reply.sound_started()
+
         try:
             if (
                 self._muted_event.is_set()
@@ -7345,6 +7380,7 @@ class PerlaLivePTY:
                     drain()
                 SPEAKER.release("reply")
                 self._hud("action", "Perla", cleaned)
+                self._reset_turn_timing()
                 return True
             if self._barge_in_event.is_set():
                 return False
@@ -7444,7 +7480,7 @@ class PerlaLivePTY:
                                 _wrapped_chunks(),
                                 on_level=_on_level,
                                 cancel_event=self._barge_in_event,
-                                on_audio_start=self._arm_barge_in,
+                                on_audio_start=_sound_started,
                                 clause_text=text_left,
                             )
                         else:
@@ -7453,7 +7489,7 @@ class PerlaLivePTY:
                                 sample_rate=tts_sr,
                                 on_level=_on_level,
                                 cancel_event=self._barge_in_event,
-                                on_audio_start=self._arm_barge_in,
+                                on_audio_start=_sound_started,
                             )
                         if reply.error is not None and not _aborted():
                             raise reply.error
@@ -7528,6 +7564,7 @@ class PerlaLivePTY:
                 except Exception:
                     pass
             SPEAKER.release("reply")
+            self._write_latency_row(reply)
 
         def _finish_aborted_turn_state(turn_gen: int) -> None:
             superseded = (
@@ -9337,6 +9374,7 @@ class PerlaLivePTY:
                     )
                     return None
             completed_speech = True
+            self._endpoint_wait_ms = None if entered_hold_mode else silence_elapsed * 1000.0
             return audio
         finally:
             recording_active[0] = False
@@ -10253,6 +10291,7 @@ class PerlaLivePTY:
                         self._play_wake_cue(blocking=False)
                     if self._handle_quick_command(remainder):
                         continue
+                    self._endpoint_wait_ms = silence_elapsed * 1000.0
                     refined_remainder, extra_ms = self._resolve_one_breath_remainder(
                         audio, sample_rate=sr, fast_remainder=remainder
                     )
