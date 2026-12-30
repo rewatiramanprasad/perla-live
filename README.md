@@ -431,7 +431,7 @@ perla-doctor --uninstall-autostart
 
 ### 7. Private Zero-Port Telegram Phone Bridge ("Perla Anywhere")
 
-Message or send voice notes to your computer's Perla from your phone with **zero open ports** (outbound HTTPS long-polling), strict single-user `chat_id` whitelist, and **Remote SafetyGate** (blocks shell commands, screen lock, shutdown/reboot, destructive deletes, and remote GUI clicks/typing):
+Message or send voice notes to your computer's Perla from your phone with **zero open ports** (outbound HTTPS long-polling), strict single-user whitelist (both the chat and the sender must be you, in your private chat with the bot; groups are ignored), and **Remote SafetyGate** (blocks shell commands, screen lock, shutdown/reboot, destructive deletes, and remote GUI clicks/typing):
 
 ```bash
 # 1. Add BotFather token & your numeric Telegram chat ID to ~/.perla/secrets.env (NEVER config.yaml)

@@ -794,6 +794,30 @@ def is_authorized_chat(chat_id: Any, allowed_chat_id: str) -> bool:
     return incoming == allowed
 
 
+def is_private_chat_id(chat_id: str) -> bool:
+    """Telegram gives people positive ids, and groups and channels negative ones."""
+    return str(chat_id or "").strip().isdigit()
+
+
+def is_authorized_message(message: dict[str, Any], allowed_chat_id: str) -> bool:
+    """True only for the owner writing in their own private chat with the bot.
+
+    There the chat id is the owner's own id, so both must match. A group never passes, even if its id
+    is configured as the allowed chat: anyone in it could give Perla commands.
+    """
+    chat = message.get("chat")
+    if not isinstance(chat, dict) or not is_authorized_chat(chat.get("id"), allowed_chat_id):
+        return False
+    if not is_private_chat_id(allowed_chat_id) or chat.get("type", "private") != "private":
+        return False
+    if message.get("sender_chat") is not None:  # written in the name of a group or channel
+        return False
+    if "from" not in message:  # only the owner and the bot can write in this chat
+        return True
+    sender = message["from"]
+    return isinstance(sender, dict) and is_authorized_chat(sender.get("id"), allowed_chat_id)
+
+
 def is_authorized_callback(callback_query: dict[str, Any], allowed_chat_id: str) -> bool:
     """Strict fail-closed auth for Telegram `callback_query`: BOTH `from.id` AND `message.chat.id` must match."""
     if not isinstance(callback_query, dict):
@@ -4549,7 +4573,7 @@ class TelegramBridge:
         chat = msg.get("chat") or {}
         chat_id = chat.get("id")
 
-        if not is_authorized_chat(chat_id, self.allowed_chat_id):
+        if not is_authorized_message(msg, self.allowed_chat_id):
             log_event(
                 "telegram_unauthorized_dropped",
                 level="WARNING",
@@ -5031,6 +5055,12 @@ class TelegramBridge:
                 "in environment or ~/.perla/secrets.env"
             )
             return False
+        if not is_private_chat_id(self.allowed_chat_id):
+            log_event("telegram_allowed_chat_is_not_private", level="WARNING")
+            logger.warning(
+                "Telegram messages will be ignored: TELEGRAM_ALLOWED_CHAT_ID must be your own private "
+                "chat number, not a group"
+            )
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
                 return True
